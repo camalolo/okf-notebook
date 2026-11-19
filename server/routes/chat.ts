@@ -25,7 +25,10 @@ import { buildResumeMessages } from '../lib/resume.js';
 import { chatLogger, newTraceId } from '../lib/logger.js';
 import { webSearch } from '../lib/web-search.js';
 import { webFetch } from '../lib/web-fetch.js';
-import { erc20Balances } from '../lib/erc20.js';
+import { balances, transfers, portfolioSnapshot } from '../lib/erc20.js';
+import { safeInfo } from '../lib/evm.js';
+import { aavePositions, AAVE_CHAINS } from '../lib/aave.js';
+import { dexQuote } from '../lib/dex.js';
 import { evalMaths } from '../lib/maths.js';
 import { mcpManager } from '../lib/mcp-manager.js';
 import { validateWorkspaceAuth } from '../lib/workspace-auth.js';
@@ -269,11 +272,17 @@ const ERC20_BALANCES_TOOL: ToolDefinition = {
   function: {
     name: 'erc20_balances',
     description:
-      'List all ERC-20 tokens held by an address on an EVM chain, with symbol, normalized balance, ' +
-      'and USD value where known. Read-only public API (Blockscout). Returns ' +
-      '{ address, chain, tokens: [{ chain, token_address, symbol, name, raw_balance, balance, usd_value }] } ' +
-      'sorted by USD value — usd_value is null when no exchange rate is known. Capped at 200 rows ' +
-      '(wallets can hold thousands of spam airdrops); truncated: true + total then report the cut.',
+      'List token holdings of an address on EVM chains (read-only Blockscout data). ' +
+      'kind="erc20" (default) returns ERC-20 tokens (incl. ERC-404) with symbol, normalized balance and ' +
+      'USD value where known; kind="native" returns the native coin balance (gas money: ETH / XDAI / POL) ' +
+      'with its USD value; kind="nft" returns NFT collections (ERC-721/ERC-1155) aggregated per contract ' +
+      'with instance counts and token ids. chain="all" queries every supported chain in one call ' +
+      '(ethereum, gnosis, base, arbitrum, optimism, polygon). reputation="ok" (default) drops tokens ' +
+      'Blockscout flags as spam/scam — every row still carries its reputation; reputation="all" keeps ' +
+      'everything. Returns { address, kind, tokens: [{ chain, kind, token_address, symbol, name, ' +
+      'raw_balance, balance, usd_value, reputation }], chains: [{ chain, ok, rows, error? }] } sorted by ' +
+      'USD value (null last); capped at 200 rows with truncated/total. Per-chain errors are reported in ' +
+      'chains[] rather than failing the whole call (spam_filtered counts rows dropped by reputation).',
     parameters: {
       type: 'object',
       properties: {
@@ -283,10 +292,203 @@ const ERC20_BALANCES_TOOL: ToolDefinition = {
         },
         chain: {
           type: 'string',
-          description: 'The EVM chain: "ethereum" or "gnosis".',
+          description:
+            'EVM chain: ethereum (default), gnosis, base, arbitrum, optimism, polygon — or "all" to query every chain.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['erc20', 'native', 'nft'],
+          description: 'What to list: ERC-20 tokens (default), the native coin balance, or NFT collections.',
+        },
+        reputation: {
+          type: 'string',
+          enum: ['ok', 'all'],
+          description: 'Reputation filter: "ok" (default) drops Blockscout-flagged spam/scam tokens; "all" keeps everything.',
         },
       },
-      required: ['address', 'chain'],
+      required: ['address'],
+    },
+  },
+};
+
+const ERC20_TRANSFERS_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'erc20_transfers',
+    description:
+      'List token transfer events for an address on one EVM chain, newest first — balances say what is held, ' +
+      'transfers say what happened (e.g. Aave supply/withdraw churn shows as token movements). Covers ERC-20, ' +
+      'ERC-721 and ERC-1155 transfers. Filter by direction (in = received, out = sent, all), a start time ' +
+      '(since: ISO date or unix seconds; pagination stops once older events are reached), and optionally one ' +
+      'token contract. Returns up to `limit` rows plus a `next_cursor` when more remain — pass it back as ' +
+      '`cursor` to continue; when the since bound was reached instead, next_cursor is omitted and ' +
+      'reached_since=true. Each row: { timestamp, transaction_hash, direction, from, to, type ' +
+      '(token_transfer|token_minting|token_burning), method, token: { address, symbol, name, type, reputation }, ' +
+      'value, raw_value, token_id } — no historical USD pricing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        address: {
+          type: 'string',
+          description: 'The wallet address (0x-prefixed hex) whose transfers to list.',
+        },
+        chain: {
+          type: 'string',
+          description: 'EVM chain: ethereum (default), gnosis, base, arbitrum, optimism or polygon.',
+        },
+        direction: {
+          type: 'string',
+          enum: ['in', 'out', 'all'],
+          description: 'Transfer direction relative to the address: "in" (received), "out" (sent), "all" (default).',
+        },
+        since: {
+          type: 'string',
+          description: 'Only transfers at or after this time — ISO date (2026-11-01) or unix seconds (1761955200).',
+        },
+        token: {
+          type: 'string',
+          description: 'Optional: restrict to one token contract (0x-prefixed hex).',
+        },
+        cursor: {
+          type: 'string',
+          description: 'Opaque next_cursor from a previous call, to fetch the next page.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max transfers to return (default 25, max 100).',
+        },
+      },
+      required: ['address'],
+    },
+  },
+};
+
+const PORTFOLIO_SNAPSHOT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'portfolio_snapshot',
+    description:
+      'One-call portfolio snapshot for up to 10 addresses: native coin balance + ERC-20 holdings (NFTs ' +
+      'optional) normalized to { address, chain, kind, token_address, symbol, name, balance, usd_value, ' +
+      'reputation } rows, with per-address/chain USD totals (native_usd, erc20_usd, total_usd, counts) and ' +
+      'a grand total via live Blockscout prices. chain defaults to "all" six supported chains. ' +
+      'reputation="ok" (default) drops flagged spam rows. Records as_of (ISO time) so the numbers stay ' +
+      'auditable/reproducible — re-run the call to snapshot a later state. Rows are capped at 300 ' +
+      '(truncated/total_rows then report the cut); per-chain failures are reported in chains[].',
+    parameters: {
+      type: 'object',
+      properties: {
+        addresses: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '1–10 wallet addresses (0x-prefixed hex).',
+        },
+        chain: {
+          type: 'string',
+          description:
+            'EVM chain: ethereum, gnosis, base, arbitrum, optimism, polygon — or "all" (default) for every chain.',
+        },
+        reputation: {
+          type: 'string',
+          enum: ['ok', 'all'],
+          description: 'Reputation filter for token rows: "ok" (default) drops flagged spam/scam; "all" keeps everything.',
+        },
+        include_nft: {
+          type: 'boolean',
+          description: 'Include NFT collection rows too (default false — NFTs carry no USD value).',
+        },
+      },
+      required: ['addresses'],
+    },
+  },
+};
+
+const SAFE_INFO_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'safe_info',
+    description:
+      'Read a Safe multisig straight from the chain (Safe and SafeL2 proxies): owners, threshold, ' +
+      'version and nonce. Returns { chain, address, is_safe, owners[], threshold, policy ("2-of-2"), ' +
+      'version, nonce }. Use it to verify who controls a Safe and how many signatures an execution ' +
+      'needs instead of trusting notes. Errors when the address is not a Safe.',
+    parameters: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'The Safe proxy address (0x-prefixed hex).' },
+        chain: {
+          type: 'string',
+          description: 'EVM chain: ethereum (default), gnosis, base, arbitrum, optimism or polygon.',
+        },
+      },
+      required: ['address'],
+    },
+  },
+};
+
+const AAVE_POSITIONS_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'aave_positions',
+    description:
+      'Read a wallet Aave v3 position from the chain on one chain (ethereum, gnosis, base, arbitrum, ' +
+      'optimism, polygon): supplied and borrowed reserves with balances and USD values (AaveOracle ' +
+      'prices), current supply / variable-borrow / stable-borrow APYs (compounded), which reserves are ' +
+      'enabled as collateral, and the account health factor, borrowing power, LTV and liquidation ' +
+      'threshold from Pool.getUserAccountData(). Use this for protocol state — what a deposit earns, ' +
+      'liquidation risk, the borrow side; erc20_balances only shows token balances. Returns { chain, ' +
+      'user, as_of, account: {...}, positions: [...] }. health_factor is null when there is no debt.',
+    parameters: {
+      type: 'object',
+      properties: {
+        address: { type: 'string', description: 'The wallet address (0x-prefixed hex).' },
+        chain: {
+          type: 'string',
+          description: 'EVM chain: ethereum (default), gnosis, base, arbitrum, optimism or polygon.',
+        },
+      },
+      required: ['address'],
+    },
+  },
+};
+
+const DEX_QUOTE_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'dex_quote',
+    description:
+      'Forecast a token swap on one chain before executing it: expected buy amount, price, minimum ' +
+      'received (slippage) and the fee/gas breakdown, from CoW Protocol (ethereum, gnosis, arbitrum, ' +
+      'base; solver fee + expiry) or LI.FI (all six chains; aggregated route, fee and gas costs). ' +
+      'No transaction is created and nothing is signed. `amount` is human units (e.g. "1.5") of the ' +
+      'sell token, or of the buy token when side="buy". Tokens are contract addresses or "native". ' +
+      'Returns { provider, sell_token, buy_token, sell_amount, buy_amount, price, min_buy_amount_raw?, ' +
+      'fee, gas_usd?, valid_to?, route }. Quotes expire — re-quote right before executing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        chain: {
+          type: 'string',
+          description: 'EVM chain: ethereum (default), gnosis, base, arbitrum, optimism or polygon.',
+        },
+        sell_token: { type: 'string', description: 'Token to sell: contract address or "native".' },
+        buy_token: { type: 'string', description: 'Token to buy: contract address or "native".' },
+        amount: { type: 'string', description: 'Amount in human units, e.g. "1.5" or "250".' },
+        side: {
+          type: 'string',
+          enum: ['sell', 'buy'],
+          description: '"sell" (default) = exact input amount; "buy" = exact output amount.',
+        },
+        from_address: {
+          type: 'string',
+          description: 'Optional trader address — improves the quote (approval/balance checks); a Safe or EOA.',
+        },
+        slippage: {
+          type: 'number',
+          description: 'Slippage tolerance in percent (default 0.5). Used by the LI.FI provider.',
+        },
+      },
+      required: ['sell_token', 'buy_token', 'amount'],
     },
   },
 };
@@ -350,6 +552,11 @@ export const READONLY_TOOLS: ToolDefinition[] = [
   WEB_SEARCH_TOOL,
   WEB_FETCH_TOOL,
   ERC20_BALANCES_TOOL,
+  ERC20_TRANSFERS_TOOL,
+  PORTFOLIO_SNAPSHOT_TOOL,
+  SAFE_INFO_TOOL,
+  AAVE_POSITIONS_TOOL,
+  DEX_QUOTE_TOOL,
 ];
 
 /**
@@ -538,11 +745,92 @@ export async function executeTool(name: string, args: any, ctx: ToolContext): Pr
 
     case 'erc20_balances': {
       const address = String(args?.address ?? '').trim();
-      const chain = String(args?.chain ?? '').trim();
       if (!address) return { error: 'address is required' };
-      if (!chain) return { error: 'chain is required (ethereum or gnosis)' };
       try {
-        return await erc20Balances(address, chain);
+        return await balances({
+          address,
+          chains: args?.chain ? String(args.chain) : undefined,
+          kind: args?.kind ? String(args.kind) : undefined,
+          reputation: args?.reputation ? String(args.reputation) : undefined,
+        });
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case 'erc20_transfers': {
+      const address = String(args?.address ?? '').trim();
+      if (!address) return { error: 'address is required' };
+      try {
+        return await transfers({
+          address,
+          chain: args?.chain ? String(args.chain) : undefined,
+          direction: args?.direction ? String(args.direction) : undefined,
+          since: args?.since ? String(args.since) : undefined,
+          token: args?.token ? String(args.token) : undefined,
+          cursor: args?.cursor ? String(args.cursor) : undefined,
+          limit: args?.limit !== undefined ? Number(args.limit) : undefined,
+        });
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case 'portfolio_snapshot': {
+      const addresses = Array.isArray(args?.addresses)
+        ? (args.addresses as unknown[]).map((a) => String(a ?? '').trim()).filter(Boolean)
+        : String(args?.addresses ?? '').trim()
+          ? [String(args.addresses).trim()]
+          : [];
+      if (addresses.length === 0) return { error: 'addresses is required (array of 0x addresses)' };
+      try {
+        return await portfolioSnapshot({
+          addresses,
+          chain: args?.chain ? String(args.chain) : undefined,
+          reputation: args?.reputation ? String(args.reputation) : undefined,
+          includeNft: args?.include_nft === true || args?.includeNft === true,
+        });
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case 'safe_info': {
+      const address = String(args?.address ?? '').trim();
+      if (!address) return { error: 'address is required' };
+      try {
+        return await safeInfo({ address, chain: args?.chain ? String(args.chain) : undefined });
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case 'aave_positions': {
+      const address = String(args?.address ?? '').trim();
+      if (!address) return { error: 'address is required' };
+      try {
+        return await aavePositions({ address, chain: args?.chain ? String(args.chain) : undefined });
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    case 'dex_quote': {
+      const sellToken = String(args?.sell_token ?? '').trim();
+      const buyToken = String(args?.buy_token ?? '').trim();
+      const amount = String(args?.amount ?? '').trim();
+      if (!sellToken || !buyToken) return { error: 'sell_token and buy_token are required' };
+      if (!amount) return { error: 'amount is required (human units, e.g. "1.5")' };
+      try {
+        return await dexQuote({
+          chain: args?.chain ? String(args.chain) : undefined,
+          sell_token: sellToken,
+          buy_token: buyToken,
+          amount,
+          side: args?.side ? String(args.side) : undefined,
+          from_address: args?.from_address ? String(args.from_address) : undefined,
+          slippage: args?.slippage !== undefined ? Number(args.slippage) : undefined,
+        });
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }
@@ -869,12 +1157,58 @@ export async function buildSystemPrompt(
           'tool for exact calculations — ALWAYS call eval_maths for arithmetic beyond trivial',
           'mental math instead of guessing: it is exact (no floating-point errors) and free.',
         ]),
-    ...(has('erc20_balances')
+    ...(has('erc20_balances') ||
+    has('erc20_transfers') ||
+    has('portfolio_snapshot') ||
+    has('aave_positions') ||
+    has('safe_info') ||
+    has('dex_quote')
       ? [
           '',
-          'You also have an erc20_balances tool to enumerate the ERC-20 tokens held by a wallet',
-          'address on ethereum or gnosis (with USD values where known). Use it whenever the user',
-          'asks about token holdings, wallet balances, or portfolio values on those chains.',
+          'You also have read-only on-chain tools (no wallet keys), covering ethereum, gnosis, base,',
+          'arbitrum, optimism and polygon:',
+          ...(has('erc20_balances')
+            ? [
+                '- erc20_balances — token holdings of an address: kind="erc20" (default), kind="native" for',
+                '  the gas coin (ETH/XDAI/POL) balance, or kind="nft" for NFT collections; chain="all" for',
+                '  every chain at once. reputation="ok" (default) hides API-flagged spam airdrops.',
+              ]
+            : []),
+          ...(has('erc20_transfers')
+            ? [
+                '- erc20_transfers — transfer history (what actually moved): direction in/out/all, a',
+                '  `since` start time, and cursor pagination for long histories.',
+              ]
+            : []),
+          ...(has('portfolio_snapshot')
+            ? [
+                '- portfolio_snapshot — one call returning normalized rows plus USD totals for up to 10',
+                '  addresses (chain="all" by default), with an as_of timestamp for reproducible snapshots.',
+              ]
+            : []),
+          'Use these whenever the user asks about holdings, balances, portfolio values or on-chain',
+          'activity instead of guessing or fetching block explorers.',
+          ...(has('aave_positions')
+            ? [
+                '',
+                'Protocol-state tools read contracts directly (public RPC, no wallet keys):',
+                `- aave_positions — Aave v3 position for one address on ${AAVE_CHAINS.join(', ')}: supplied/`,
+                '  borrowed reserves, wallet balance USD values, supply + borrow APYs, collateral flags and',
+                '  the account health factor. Use it for what a deposit earns or liquidation risk.',
+              ]
+            : []),
+          ...(has('safe_info')
+            ? [
+                '- safe_info — a Safe multisig\'s owners, threshold, version and nonce read from the chain',
+                '  (verifies "2-of-2" claims instead of trusting notes).',
+              ]
+            : []),
+          ...(has('dex_quote')
+            ? [
+                '- dex_quote — forecast a swap before executing: expected amount, price, minimum received,',
+                '  fees and gas (CoW Protocol or LI.FI). Nothing is signed; re-quote before executing.',
+              ]
+            : []),
         ]
       : []),
     ...(mcpToolNames.length > 0

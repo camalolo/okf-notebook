@@ -22,6 +22,11 @@ describe('chat tool lists (regression: git tools silently unplugged in 6cb3ac3)'
       'web_search',
       'web_fetch',
       'erc20_balances',
+      'erc20_transfers',
+      'portfolio_snapshot',
+      'safe_info',
+      'aave_positions',
+      'dex_quote',
     ]);
   });
 

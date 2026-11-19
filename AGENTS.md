@@ -253,7 +253,8 @@ Each successful `edit_file`/`create_file`/`delete_file`/`undo_edit` emits an
 `edit_applied` SSE
 event carrying the diff/contents so the frontend can render a collapsible diff
 card. Readonly-role users get only `read_file`, `list_files`, `eval_maths`,
-`web_search`, and `erc20_balances`. Git inspection (`git_status`, `git_diff`, `git_log`) is
+`web_search`, `web_fetch`, `erc20_balances`, `erc20_transfers`, and
+`portfolio_snapshot`. Git inspection (`git_status`, `git_diff`, `git_log`) is
 **full-role only** (`GIT_TOOLS` in `chat.ts`, spread into `FULL_TOOLS`;
 also given to the digest agent) — they were removed from `READONLY_TOOLS`
 by mistake in 6cb3ac3 and restored 2026-08-21. `buildSystemPrompt` derives
@@ -366,7 +367,8 @@ pre-digest research phase (`digest.research`), running after cleanup (if
 enabled) and before the review. Where cleanup grounds its edits in a
 deterministic lint report, this pass grounds them in the **live web**: a
 `runReadOnlyTask` loop (default `READONLY_TOOLS` — which include
-`web_search`, `web_fetch` and `erc20_balances` — plus `WRITE_TOOLS` via
+`web_search`, `web_fetch`, `erc20_balances`, `erc20_transfers` and
+`portfolio_snapshot` — plus `WRITE_TOOLS` via
 `extraTools`, author "Notebook Maintenance", max 40 iterations) reads the
 bundle's factual claims (numbers, prices, versions, statuses, "as of …"
 notes), verifies them online — `web_search` to find candidate sources,
@@ -535,27 +537,111 @@ PDF pages are unsupported on the direct path (the proxy may or may not
 extract them; gov sites often host the authoritative text as PDF — a future
 improvement would route those through `doc-extract`).
 
-### ERC-20 balances (`erc20_balances` built-in tool)
+### Wallet tooling (`erc20_balances`, `erc20_transfers`, `portfolio_snapshot`)
 
-The `erc20_balances` tool is a **built-in** tool (not an MCP server) exposed to
-all users (readonly + full; part of `READONLY_TOOLS`). It enumerates every
-ERC-20 token held by an address on `ethereum` or `gnosis` via the public
-**Blockscout v2 API** (`/api/v2/addresses/{addr}/token-balances` — no key
-needed, read-only, no wallet key material involved). Implementation:
-`server/lib/erc20.ts`. Notes:
+Three **built-in** tools (not MCP servers) exposed to all users (readonly +
+full; part of `READONLY_TOOLS`), implemented in `server/lib/erc20.ts`. They
+read public Blockscout data only — no wallet key material is involved.
 
-- Filters to `type === "ERC-20"` (drops NFTs) and non-zero balances; the live
-  API names the token contract field `address_hash` (older docs say `address`) —
-  both are accepted.
-- Normalizes `value` by `10^decimals` using BigInt math (rounded to 10 decimal
-  places — the exact units stay in `raw_balance`); `usd_value` =
-  `balance × exchange_rate` rounded to cents, `null` when the rate is unknown
-  (most RealT property tokens have no on-explorer rate).
-- Output is sorted by USD value desc (unknown-rate tokens last, by balance) and
-  **capped at 200 rows** (`truncated: true` + `total` when cut) — busy wallets
-  can hold thousands of spam-airdrop tokens that would otherwise flood the chat
-  context.
-- Chain aliases accepted: `eth`→ethereum, `xdai`/`gno`→gnosis.
+**Chains** — `ethereum`, `gnosis`, `base`, `arbitrum`, `optimism`, `polygon`
+(aliases: `eth`, `xdai`/`gno`, `arb`, `op`, `matic`/`pol`; `all` = every
+chain). Each maps to a `ChainInfo` with chain id, public instance and native
+coin (ETH / XDAI / POL).
+
+**Provider order** — each request tries the **Blockscout PRO API**
+(`https://api.blockscout.com/{chainId}/api/v2/…`, `apikey=`) when
+`BLOCKSCOUT_API_KEY` is set, then the chain's public v2 instance (keyless).
+One free PRO key covers every chain (dev.blockscout.com) — needed in practice:
+the official `*.blockscout.com` instances now answer plain HTTP clients with a
+Cloudflare challenge (gnosis, base, arbitrum, polygon → 403; ethereum works but
+is slow, optimism via `explorer.optimism.io` is open). The error message names
+the tried providers and points at `BLOCKSCOUT_API_KEY` when a chain is gated.
+Errors are retried once on 429 (honouring `Retry-After`, capped 5s) and 5xx.
+
+- `erc20_balances {address, chain?, kind?, reputation?}` — `kind`:
+  `erc20` (default; includes ERC-404), `native` (the gas coin balance from
+  `/addresses/{addr}` with its USD value from `/stats`), or `nft`
+  (ERC-721/ERC-1155 aggregated per contract: `instances`, `balance` = total
+  quantity, first 20 `token_ids`). `chain` defaults to ethereum and accepts
+  `all`. `reputation: "ok"` (default) drops rows whose per-token Blockscout
+  `reputation` is a spam/scam marker (unknown/null is kept, so nothing is
+  hidden silently); `reputation: "all"` keeps everything and rows always carry
+  their `reputation`. Result: `{ address, kind, reputation, tokens[], chains:
+  [{chain, ok, rows, error?}], spam_filtered?, truncated?, total?, error? }` —
+  one blocked chain lands in `chains[]` without failing the call. Rows sorted
+  by USD desc (unknown last) and capped at **200**; `raw_balance` keeps exact
+  units, `balance` is normalized via BigInt (`10^-decimals`, 10 dp) and
+  `usd_value = balance × exchange_rate` rounded to cents.
+- `erc20_transfers {address, chain?, direction?, since?, token?, cursor?,
+  limit?}` — transfer history, newest first (`/addresses/{addr}/token-transfers`).
+  `direction` in/out/all maps to the upstream `filter=to|from` **and** is
+  re-checked per row (instances differ). `since` accepts an ISO date
+  (`2026-11-01` = UTC midnight), full ISO or unix seconds; pagination stops as
+  soon as an older event is seen (`reached_since: true`, no cursor).
+  `limit` default 25, max 100; the endpoint serves 50/page, so the tool pages
+  upstream until `limit` is filled and returns an opaque `next_cursor`
+  (base64url of `next_page_params`) that the caller passes back as `cursor`.
+  Rows: `{timestamp, transaction_hash, direction, from, to, type
+  (transfer|minting|burning), method, token:{address,symbol,name,type,
+  reputation}, value, raw_value, token_id}` — no historical USD pricing.
+  Token filter via `token` (contract address).
+- `portfolio_snapshot {addresses[], chain?, reputation?, include_nft?}` — one
+  call, up to **10 addresses** × one chain or `all` (default): native + ERC-20
+  rows (NFT rows when `include_nft: true`), normalized to
+  `{address, chain, kind, token_address, symbol, name, balance, usd_value,
+  reputation}`, plus `totals: [{address, chain, native_usd, erc20_usd,
+  total_usd, erc20_count, nft_count}]`, a grand `total_usd` and `as_of` (ISO
+  timestamp) for reproducible portfolio snapshots. Requests run through a
+  4-way pool to stay inside free-tier rate limits; native prices are cached
+  per chain for 5 minutes. Rows capped at 300 (`truncated`/`total_rows`).
+
+Tests: `server/lib/erc20.test.ts` mocks `fetch` and covers chain routing
+(instance + PRO URLs), kind/native/nft rows, reputation filtering, multi-chain
+partial failures, transfer pagination/cursor/since/direction, snapshot totals
+and error paths.
+
+### Protocol reads (`aave_positions`, `safe_info`, `dex_quote` built-in tools)
+
+Three more **built-in** tools (readonly + full, part of `READONLY_TOOLS`) for
+protocol state that token balances cannot show. All read-only, no wallet keys;
+implemented in `server/lib/aave.ts`, `server/lib/evm.ts` and `server/lib/dex.ts`.
+
+**Transport** — on-chain reads go through viem public clients over keyless RPC
+(PublicNode by default; override any chain with `EVM_RPC_URL_<CHAIN>`, e.g.
+`EVM_RPC_URL_GNOSIS`). Multicall3 batches the reads. `toAddress()` normalizes
+and checksums; `parseTokenAmount()` converts human decimals exactly.
+
+- `aave_positions {address, chain?}` — Aave v3 on ethereum, gnosis, base,
+  arbitrum, optimism, polygon (Pool addresses from the canonical
+  aave-address-book, verified live). Four multicall rounds: reserves list +
+  `getUserAccountData` + `getUserConfiguration` + provider → oracle prices +
+  per-reserve `getReserveData` → user balances on every aToken/debt token →
+  decimals/symbol for held reserves. Returns supplied/borrowed amounts with
+  AaveOracle-priced USD values, supply/variable/stable APYs (ray rates
+  compounded per second), per-reserve collateral flags (the user bitmap packs
+  **two bits per reserve**: even = borrowing, odd = collateral) and the account
+  health factor (null + note when there is no debt), LTV and liquidation
+  threshold. A deposit with collateral disabled shows `collateral_enabled:
+  false` and zero account totals — that is the protocol truth, not a bug.
+- `safe_info {address, chain?}` — `getOwners`, `getThreshold`, `VERSION`,
+  `nonce` read on the Safe proxy itself (SafeL2 included) in one multicall.
+  Returns `{ owners[], threshold, policy: "2-of-2", version, nonce }`; reverts
+  surface as "is not a Safe".
+- `dex_quote {chain?, sell_token, buy_token, amount, side?, from_address?,
+  slippage?}` — swap cost forecasts, nothing executes. Providers: **CoW
+  Protocol** (ethereum/gnosis/arbitrum/base; slugs `mainnet`, `xdai`,
+  `arbitrum_one`, `base`; `sellAmountBeforeFee`/`buyAmount` depending on side;
+  solver fee surfaced, native input quoted as wrapped with a note) with **LI.FI**
+  fallback on every chain (aggregated route, `feeCosts`, `gasCosts`,
+  `toAmountMin`, execution duration). Tokens are addresses or `native`;
+  decimals/symbols are read on-chain and cached 1h. Quotes expire (`valid_to` /
+  execution duration) — re-quote before executing.
+
+Tests: `server/lib/protocols.test.ts` covers the ray→APY conversion, the
+collateral bitmap, amount/address helpers, and dex quote normalization +
+provider fallback with a mocked fetch (JSON-RPC + CoW/LiFi canned responses);
+the on-chain paths were verified live against Arbitrum (Safe 2-of-2, Aave
+positions with and without debt).
 
 ### Auth model (`server/auth.ts`, `server/config.ts`, `server/lib/workspace-auth.ts`)
 
@@ -684,6 +770,13 @@ annotated list):
   stripped; key defaults to `LLM_API_KEY` (LAN needs none).
 - `EXA_API_KEY` / `TAVILY_API_KEY` / `TINYFISH_API_KEY` / `SERPER_API_KEY` —
   optional, direct web_search fallbacks (any one enables them).
+- `BLOCKSCOUT_API_KEY` — optional Blockscout PRO key (`proapi_…`, free at
+  dev.blockscout.com) used first by the wallet tools for every chain; without
+  it only the keyless per-instance APIs are used (Cloudflare-gated on gnosis,
+  base, arbitrum and polygon).
+- `EVM_RPC_URL_<CHAIN>` — optional RPC override for the protocol tools
+  (`aave_positions`, `safe_info`, token metadata), e.g.
+  `EVM_RPC_URL_GNOSIS=https://…`. Default: keyless PublicNode endpoints.
 - `DIGEST_TO` / `DIGEST_FROM` / `DIGEST_SMTP_HOST` / `DIGEST_SMTP_PORT` /
   `DIGEST_CRON` / `DIGEST_TZ` / `DIGEST_DISABLED` — daily digest email.
 - `DEPLOY_DIR` — target directory for `scripts/deploy.mjs`.

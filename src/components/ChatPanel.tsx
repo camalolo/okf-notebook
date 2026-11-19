@@ -310,7 +310,33 @@ function formatToolCall(tc: ToolCallInfo): ToolCallLabel {
     case 'erc20_balances': {
       const addr = str('address');
       const short = addr ? `${addr.slice(0, 8)}…${addr.slice(-6)}` : 'address';
-      return { icon: '🪙', text: `ERC-20 balances: ${short} on ${str('chain') || 'chain'}` };
+      const kind = str('kind') || 'erc20';
+      const label = kind === 'native' ? 'native balances' : kind === 'nft' ? 'NFTs' : 'ERC-20 balances';
+      return { icon: kind === 'nft' ? '🖼️' : '🪙', text: `${label}: ${short} on ${str('chain') || 'ethereum'}` };
+    }
+    case 'erc20_transfers': {
+      const addr = str('address');
+      const short = addr ? `${addr.slice(0, 8)}…${addr.slice(-6)}` : 'address';
+      const dir = str('direction') || 'all';
+      return { icon: '🔁', text: `Transfers (${dir}): ${short} on ${str('chain') || 'ethereum'}` };
+    }
+    case 'safe_info': {
+      const addr = str('address');
+      const short = addr ? `${addr.slice(0, 8)}…${addr.slice(-6)}` : 'address';
+      return { icon: '🔐', text: `Safe info: ${short} on ${str('chain') || 'ethereum'}` };
+    }
+    case 'aave_positions': {
+      const addr = str('address');
+      const short = addr ? `${addr.slice(0, 8)}…${addr.slice(-6)}` : 'address';
+      return { icon: '🏦', text: `Aave v3 position: ${short} on ${str('chain') || 'ethereum'}` };
+    }
+    case 'dex_quote': {
+      const pair = `${trunc(str('sell_token'), 12) || '?'} → ${trunc(str('buy_token'), 12) || '?'}`;
+      return { icon: '💱', text: `Quote ${str('amount') || ''} ${pair} on ${str('chain') || 'ethereum'}` };
+    }
+    case 'portfolio_snapshot': {
+      const count = Array.isArray(args.addresses) ? args.addresses.length : 1;
+      return { icon: '📊', text: `Portfolio snapshot: ${count} address${count === 1 ? '' : 'es'} on ${str('chain') || 'all chains'}` };
     }
 
     // --- Browser MCP tools ---
