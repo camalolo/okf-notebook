@@ -11,6 +11,7 @@ import chatsRouter from './routes/chats.js';
 import authRouter from './routes/auth.js';
 import { settingsRouter } from './routes/settings.js';
 import { mcpsRouter } from './routes/mcps.js';
+import { oauthCallbackHandler } from './routes/oauth-callback.js';
 import { mcpManager } from './lib/mcp-manager.js';
 import { listModels } from './lib/llm.js';
 import { loadMcpServers } from './mcps.js';
@@ -49,6 +50,12 @@ app.use(
   }),
 );
 setupPassport(app);
+
+// Public OAuth redirect target for the google-workspace MCP (vendored fork):
+// Google sends the consented browser here, the handler drops the code into the
+// MCP auth dir for the child to exchange. Registered before the SPA fallback
+// (which would otherwise serve index.html for this GET).
+app.get('/oauth/google/callback', oauthCallbackHandler);
 
 // Routes
 app.use('/api/notebook/auth', authRouter);

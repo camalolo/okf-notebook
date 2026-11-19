@@ -536,6 +536,7 @@ class McpManager {
     if (this.userClients.has(`${name}|${email}`)) return;
     const config = this.configs.find((c) => c.name === name);
     if (!config) throw new Error(`Unknown MCP server: ${name}`);
+    if (!config.perUser) return; // shared instance — no per-user children
     await this.startServer(config, email);
   }
 
@@ -546,6 +547,7 @@ class McpManager {
   async restartUserServer(name: string, email: string): Promise<void> {
     const config = this.configs.find((c) => c.name === name);
     if (!config) throw new Error(`Unknown MCP server: ${name}`);
+    if (!config.perUser) return; // shared instance (auth dir from config.env) — nothing per-user to restart
 
     const key = `${name}|${email}`;
     const oldClient = this.userClients.get(key);

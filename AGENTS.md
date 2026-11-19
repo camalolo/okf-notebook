@@ -411,19 +411,41 @@ piped through the logger (prefixed `[mcp] "<name>" stderr:`) so crash reasons
 land in the journal. Intentional closes (restart/remove/stop) delete the map
 entry *before* `close()` so the eviction handler stays quiet.
 
-**Per-user MCP instances (`perUser: true`)**: the `google-workspace` server runs
-one child process per workspace-connected user. (The name `google-workspace`
-is the convention — `auth.ts`, `workspace-auth.ts`, and `digest.ts`
-special-case it; per-user token isolation only applies to a server with that
-exact name.) The MCP package resolves its
-tokens from `$HOME/.google-workspace-mcp`, so each user's instance is spawned
-with `HOME=server/data/workspace-auth/<email>/` (and a shared `npm_config_cache`
-so npx doesn't re-download the package per user). Chat `gw_*` calls route to the
-**logged-in user's** instance (`callTool(name, args, { userEmail })`), started
-lazily if they have tokens on disk. At startup one instance is started per user
-in `listWorkspaceUsers()`; if none, a tokenless instance runs for tool discovery.
-`restartUserServer(name, email)` is called from the login callback after tokens
-are written.
+**google-workspace MCP — single shared instance (vendored fork)**: since
+2026-11-17 the `google-workspace` server is a single shared stdio child running
+the **vendored fork** at
+`/home/laurent/Sources/opencode/tools/google-workspace-mcp/build/index.js`
+(fixes vs the old `npx @alanxchen/google-workspace-mcp`: fast link-based
+re-auth that never hangs on an interactive browser flow, durable consent
+tokens). It is **decoupled from opencode's** `~/.google-workspace-mcp`: the
+config carries `env` with `GOOGLE_WORKSPACE_MCP_AUTH_DIR`
+(`<DEPLOY_DIR>/var/google-workspace-mcp`, chmod 700 — token.json,
+credentials.json and the pending auth-code.json live there, preserved across
+deploys since `var/` is outside `public/` and `server/`) and
+`GOOGLE_WORKSPACE_MCP_PUBLIC_URL` (`https://notebook.camalolo.com`). On the
+first `gw_*` call with no valid token the fork returns a consent link
+(`<PUBLIC_URL>/oauth/google/callback` redirect); **notebook's own backend
+serves that callback** (`server/routes/oauth-callback.ts`, registered public —
+no auth — in `index.ts`): it writes `{code, received_at}` to
+`<AUTH_DIR>/auth-code.json`, and the fork exchanges it on the next call and
+writes `token.json` in its own auth dir. The redirect URI must be registered
+in the OAuth client (console.cloud.google.com, project `camalolo-gws-mcp`).
+Keep `.env`'s `GOOGLE_WORKSPACE_MCP_AUTH_DIR` in sync with the env block in
+`server/data/mcps.json` — the callback endpoint and the child must point at
+the same dir.
+
+**Per-user MCP instances (`perUser: true`)**: a stdio MCP server may opt into
+one child process per workspace-connected user, each spawned with
+`HOME=server/data/workspace-auth/<email>/` (and a shared `npm_config_cache`).
+Chat `gw_*` calls route to the logged-in user's instance
+(`callTool(name, args, { userEmail })`), started lazily if they have tokens on
+disk. At startup one instance is started per user in `listWorkspaceUsers()`;
+if none, a tokenless instance runs for tool discovery.
+`restartUserServer(name, email)` is called from the login callback after
+tokens are written (it no-ops for servers without `perUser`, like today's
+google-workspace). `workspace-auth.ts` still captures per-user tokens at
+login (unified OAuth) — they now back `validateWorkspaceAuth()`, the pre-call
+gate for `gw_*` tools in chat, not MCP children.
 
 **Per-bundle MCP availability**: each bundle may carry `mcps?: string[]` in
 `server/bundles.json` — the MCP server names enabled for that notebook
@@ -493,8 +515,8 @@ loop calls `validateWorkspaceAuth(email)` (`server/lib/workspace-auth.ts`) for
 the logged-in user. If the access token is stale it attempts a silent refresh
 via Google's token API; if that fails (e.g. 7-day test refresh token expired) it
 returns the sentinel `{ error: '__WORKSPACE_AUTH_REQUIRED__' }` instead of
-calling the MCP — this prevents the MCP from hanging on its own browser-based
-OAuth flow when running headless.
+calling the MCP — the MCP itself never blocks: the vendored fork's link-based
+re-auth surfaces a consent URL as a tool error instead of hanging.
 
 ### Web search (`web_search` built-in tool)
 

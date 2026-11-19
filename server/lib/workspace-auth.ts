@@ -13,6 +13,14 @@
  * Layout (runtime data, preserved across deploys):
  *   server/data/workspace-auth/<sanitized-email>/
  *     .google-workspace-mcp/{token,credentials}.json
+ *
+ * Note (2026-11-17): the google-workspace MCP no longer runs per-user $HOME
+ * instances. It is a single shared child running the vendored fork
+ * (Sources/opencode/tools/google-workspace-mcp), which resolves its auth dir
+ * from GOOGLE_WORKSPACE_MCP_AUTH_DIR (notebook-owned, see mcps.json env +
+ * .env) and re-auths through a consent link + notebook's
+ * /oauth/google/callback. These per-user token copies now only feed
+ * validateWorkspaceAuth(), the pre-call gate for gw_ tools in chat.
  */
 
 import { readFile, writeFile, mkdir, readdir } from 'fs/promises';

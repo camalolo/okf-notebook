@@ -44,8 +44,11 @@ export function setupPassport(app: express.Express): void {
           // Every login requests workspace scopes + offline access. Google
           // only returns a refresh_token on first authorization (or when
           // prompt:consent is used via ?reconnect=1). When present, write
-          // per-user tokens and (re)start that user's MCP instance so their
-          // Google account — and only theirs — is used for gw_ tools.
+          // per-user tokens — they back validateWorkspaceAuth(), the pre-call
+          // gate for gw_ tools. restartUserServer only acts when the MCP
+          // actually runs per-user instances; the vendored google-workspace
+          // fork is a shared instance with its own auth dir (mcps.json env),
+          // so the call is a no-op there.
           if (refreshToken) {
             try {
               await writeWorkspaceTokens(email, accessToken, refreshToken);
