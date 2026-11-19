@@ -555,11 +555,18 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
   /** The active model's context window — colours the indicator. Sourced
    *  from Settings on mount and from each usage event afterwards. */
   const [ctxLimit, setCtxLimit] = useState(CTX_LIMIT_DEFAULT);
+  /** The active model's id — shown in author labels, the empty state, the
+   *  typing indicator and the input placeholder. 'assistant' until Settings
+   *  loads (the fetch below resolves within the first paint). */
+  const [modelName, setModelName] = useState('assistant');
   useEffect(() => {
     getSettings()
       .then((info) => {
         if (typeof info.contextLimit === 'number' && info.contextLimit > 0) {
           setCtxLimit(info.contextLimit);
+        }
+        if (typeof info.model === 'string' && info.model.trim()) {
+          setModelName(info.model.trim());
         }
       })
       .catch(() => {});
@@ -1786,7 +1793,7 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
             {bundleIcon ?? '🤖'}
           </span>
           <div className="chat-header-info">
-            <span className="chat-header-bundle">{bundleName ?? 'GLM'}</span>
+            <span className="chat-header-bundle">{bundleName ?? modelName}</span>
             <button
               type="button"
               className="chat-history-toggle"
@@ -1933,9 +1940,9 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
         {isEmpty && (
           <div className="chat-empty">
             <div className="chat-empty-icon" aria-hidden="true">💬</div>
-            <h3>Ask GLM about this bundle</h3>
+            <h3>Ask {modelName} about this bundle</h3>
             <p>
-              GLM can read files, propose edits, and commit changes. Try
+              {modelName} can read files, propose edits, and commit changes. Try
               “Summarize the current credits status.”
             </p>
           </div>
@@ -1960,7 +1967,7 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
                     return (
                       <div className="chat-message chat-message-assistant" key={`pc${i}-${j}`}>
                         <div className="chat-msg-meta">
-                          <span className="chat-author">GLM</span>
+                          <span className="chat-author">{modelName}</span>
                           <CopyButton text={ev.text} />
                         </div>
                         <div className="chat-bubble"><ChatMarkdown content={ev.text} onNavigate={onNavigate} /></div>
@@ -2044,7 +2051,7 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
                   >
                     {m.role !== 'user' && (
                       <div className="chat-msg-meta">
-                        <span className="chat-author">GLM</span>
+                        <span className="chat-author">{modelName}</span>
                         <CopyButton text={m.content} />
                       </div>
                     )}
@@ -2106,7 +2113,7 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
             return (
               <div className="chat-message chat-message-assistant" key={`c${i}`}>
                 <div className="chat-msg-meta">
-                  <span className="chat-author">GLM</span>
+                  <span className="chat-author">{modelName}</span>
                   <CopyButton text={ev.text} />
                 </div>
                 <div className="chat-bubble"><ChatMarkdown content={ev.text} onNavigate={onNavigate} /></div>
@@ -2151,8 +2158,8 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
 
         {showTyping && (
           <div className="chat-message chat-message-assistant">
-            <span className="chat-author">GLM</span>
-            <div className="chat-typing" aria-label="GLM is typing">
+            <span className="chat-author">{modelName}</span>
+            <div className="chat-typing" aria-label={`${modelName} is typing`}>
               <span className="chat-typing-dot" />
               <span className="chat-typing-dot" />
               <span className="chat-typing-dot" />
@@ -2270,7 +2277,7 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
           ref={inputRef}
           className="chat-input"
           value={input}
-          placeholder={pendingFiles.length > 0 ? 'Ask about the attached files (optional)…' : 'Message GLM…  (Enter to send, Shift+Enter for newline)'}
+          placeholder={pendingFiles.length > 0 ? 'Ask about the attached files (optional)…' : `Message ${modelName}…  (Enter to send, Shift+Enter for newline)`}
           rows={1}
           disabled={loading}
           onChange={(e) => {
