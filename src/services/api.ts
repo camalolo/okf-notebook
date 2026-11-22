@@ -363,17 +363,25 @@ export function disconnectMcpServer(name: string): Promise<McpsInfo> {
 /* --- Document upload --- */
 
 export interface UploadResult {
-  mdPath: string;
+  /** Bundle-relative path of the stored file (markdown extraction or raw asset). */
+  path: string;
   sourceName: string;
   duplicate: boolean;
   hash: string;
+  /** What the file is. */
+  kind: 'image' | 'pdf' | 'document';
+  /**
+   * True when the raw file was kept for inline embedding because the active
+   * model accepts image input (no harness OCR transcription was written).
+   */
+  embedded?: boolean;
   chars: number;
   pages?: number;
   /** How image text was extracted ('vision' | 'tesseract') — absent for non-images. */
   ocr?: 'vision' | 'tesseract';
 }
 
-/** Upload a file to the bundle. The server extracts content and writes uploads/{slug}.md. */
+/** Upload a file to the bundle. The server stores or extracts it under uploads/. */
 export async function uploadFile(bundleId: string, file: File): Promise<UploadResult> {
   const formData = new FormData();
   formData.append('file', file);

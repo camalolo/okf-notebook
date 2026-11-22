@@ -23,6 +23,8 @@ npm start          # production: tsx server/index.ts
 
 **Runtime**: Node 20.11+ (server uses `import.meta.dirname`). Requires the bundle
 directories referenced in `server/bundles.json` to exist on the local filesystem.
+Image/PDF attachments also expect poppler's `pdftoppm` and GraphicsMagick `gm`
+on the host (see "Attachments: inline images vs OCR").
 
 **Build output**: `vite.config.ts` builds the UI to `dist/public/`, and
 `tsc -p tsconfig.server.json` compiles the server to `dist/server/`.
@@ -252,14 +254,65 @@ gate. For `full`-role users the editing tools are:
 Each successful `edit_file`/`create_file`/`delete_file`/`undo_edit` emits an
 `edit_applied` SSE
 event carrying the diff/contents so the frontend can render a collapsible diff
-card. Readonly-role users get only `read_file`, `list_files`, `eval_maths`,
-`web_search`, `web_fetch`, `erc20_balances`, `erc20_transfers`, and
-`portfolio_snapshot`. Git inspection (`git_status`, `git_diff`, `git_log`) is
+card. Readonly-role users get only `read_file`, `list_files`, `view_image`,
+`extract_text`, `eval_maths`, `web_search`, `web_fetch`, `erc20_balances`,
+`erc20_transfers`, `portfolio_snapshot`, `safe_info`, `aave_positions`, and
+`dex_quote`. Git inspection (`git_status`, `git_diff`, `git_log`) is
 **full-role only** (`GIT_TOOLS` in `chat.ts`, spread into `FULL_TOOLS`;
 also given to the digest agent) — they were removed from `READONLY_TOOLS`
 by mistake in 6cb3ac3 and restored 2026-08-21. `buildSystemPrompt` derives
 its capability sentences from the actually-exposed tool names so the prompt
 never advertises tools the request doesn't have.
+
+### Attachments: inline images vs OCR (`server/lib/attachments.ts`)
+
+Upload handling is **model-dependent**. `POST /:bundleId/upload` asks
+`modelSupportsImageInput()` (from the `/models` `input_modalities`) and picks
+one of two storage modes:
+
+- **Vision model (📷)** — the raw asset is stored verbatim as
+  `uploads/<slug>-<hash10>.<ext>` (no markdown extraction, no OCR at upload
+  time). The chat reply links to it and the image is embedded inline on every
+  turn that references it. `findDuplicate`/dedup is per-mode: asset files are
+  matched by the hash suffix in the filename, markdown extractions by
+  `sha256` frontmatter, and the two modes deliberately don't recognize each
+  other's files.
+- **Text-only model** — the previous behavior: `extractDocument()` writes
+  `uploads/<slug>.md` with `source`/`source_type`/`hash` frontmatter, images
+  go through tesseract (`ocr: 'tesseract'`), scanned PDFs through tesseract
+  on rendered pages.
+
+Embedding happens in the chat loop, not at upload: `embedAttachments(bundle.path,
+callMessages, …)` scans the user message text for `uploads/…` image/PDF
+references (📎 arrow notes, duplicate notes, bare paths), newest-first, and
+replaces the text content with `[text part, image_url parts…]`. Budgets:
+20 images, 16 MB total, 10 PDF pages (oldest refs past the budget get an
+explicit "Not embedded inline … use view_image/extract_text" note, so a
+reloaded chat never silently loses an image). Because it re-runs each turn
+from the message text, timelines stay small and old/resumed chats still get
+their images. This only happens when the active model accepts images.
+
+PDFs are rendered with poppler's `pdftoppm` (`server/lib/pdf-render.ts`, one
+invocation per page, 150 DPI default, 10-page default cap); page counts come
+from `unpdf`. `server/lib/image-tools.ts` downscales images above 4 MB with
+GraphicsMagick `gm` to JPEG ≤ 2048 px; without `gm` the original is kept up to
+a 12 MB hard cap, above which embedding fails with a clear error.
+
+The two new built-in tools let the model decide what it needs:
+
+- `view_image(path[, pages])` — returns **only a signal**
+  (`{attached, path, kind, pages}`). The loop then appends the loaded images as
+  a synthetic `user` message, so base64 never enters a persisted tool result
+  or the stored timeline. Requires an image-capable model.
+- `extract_text(path[, pages])` — images via `ocrImage` (vision first when the
+  model accepts images, tesseract otherwise), PDFs via the text layer (falling
+  back to OCR of rendered pages, 20-page cap), office/CSV/HTML/plain text via
+  `extractDocument`. Output capped at 60,000 chars.
+
+System dependencies (optional but expected on this host): `poppler-utils`
+(`pdftoppm`), `ghostscript` (not used at runtime), and GraphicsMagick (`gm`).
+Without poppler, PDF page rendering raises `PdfRenderUnavailableError` and the
+tool tells the model to try a different path.
 
 ### Exact maths (`eval_maths` built-in tool)
 

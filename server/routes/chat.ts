@@ -18,11 +18,17 @@ import {
   chatCompletion,
   chatCompletionStream,
   contextLimitFor,
+  modelSupportsImageInput,
   sleep,
 } from '../lib/llm.js';
 import { getSettings } from '../settings.js';
 import { buildResumeMessages } from '../lib/resume.js';
 import { chatLogger, newTraceId } from '../lib/logger.js';
+import { embedAttachments, loadAttachment } from '../lib/attachments.js';
+import { ocrImage, ocrPdfPages } from '../lib/ocr.js';
+import { extractDocument } from '../lib/doc-extract.js';
+import { imageMimeFromExt } from '../lib/vision-ocr.js';
+import { imageDataUrl } from '../lib/image-tools.js';
 import { webSearch } from '../lib/web-search.js';
 import { webFetch } from '../lib/web-fetch.js';
 import { balances, transfers, portfolioSnapshot } from '../lib/erc20.js';
@@ -45,6 +51,7 @@ import type {
   ToolDefinition,
   ChatMessage,
   ChatCompletionResult,
+  ChatContentPart,
   ToolCall,
 } from '../lib/llm.js';
 import { TIMEZONE } from '../config.js';
@@ -78,6 +85,59 @@ const LIST_FILES_TOOL: ToolDefinition = {
     name: 'list_files',
     description: 'List all .md files in the bundle. Returns { files: [{ path, title, type }] }.',
     parameters: { type: 'object', properties: {} },
+  },
+};
+
+const EXTRACT_TEXT_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'extract_text',
+    description:
+      'Extract the text of a document stored in the bundle (OCR). Use it when you need a ' +
+      'document as text — e.g. to save a transcription into a markdown file — or when an ' +
+      'attachment was not shown to you inline. Images are transcribed by the multimodal model ' +
+      'when it accepts images, otherwise by local tesseract OCR. PDFs use their text layer ' +
+      'first and OCR rendered pages when it is empty (pass `pages` to OCR specific pages). ' +
+      'Also works for .docx/.doc/.odt/.csv/.html. Returns ' +
+      '{ path, kind, method, text, chars, truncated?, pages? }.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Bundle-relative path to an image, PDF, or document.',
+        },
+        pages: {
+          type: 'string',
+          description: 'Optional PDF page selection, e.g. "1-3,5". Defaults to the first pages.',
+        },
+      },
+      required: ['path'],
+    },
+  },
+};
+
+const VIEW_IMAGE_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'view_image',
+    description:
+      'Show an image (or specific pages of a PDF) from the bundle to yourself. Use it when the ' +
+      'image was not embedded in the conversation, or to look again at a specific page. The ' +
+      'content is added to the conversation as a real image — not OCR text. Only available when ' +
+      'the active model accepts image input; otherwise use extract_text. Returns ' +
+      '{ attached: true, path, kind, pages }.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Bundle-relative path to an image or PDF.' },
+        pages: {
+          type: 'string',
+          description: 'PDF page selection, e.g. "1-3,5" (default: page 1). Max 5 pages per call.',
+        },
+      },
+      required: ['path'],
+    },
   },
 };
 
@@ -548,6 +608,8 @@ const SEND_EMAIL_TOOL: ToolDefinition = {
 export const READONLY_TOOLS: ToolDefinition[] = [
   READ_FILE_TOOL,
   LIST_FILES_TOOL,
+  VIEW_IMAGE_TOOL,
+  EXTRACT_TEXT_TOOL,
   EVAL_MATHS_TOOL,
   WEB_SEARCH_TOOL,
   WEB_FETCH_TOOL,
@@ -684,6 +746,20 @@ export interface ToolContext {
   user?: Express.User;
 }
 
+/** Cap large OCR/extraction outputs so one tool call can't flood the context. */
+const MAX_TOOL_TEXT_CHARS = 60_000;
+
+function capToolText(text: string): { text: string; truncated: boolean } {
+  if (text.length <= MAX_TOOL_TEXT_CHARS) return { text, truncated: false };
+  return {
+    text:
+      text.slice(0, MAX_TOOL_TEXT_CHARS) +
+      `\n\n[… truncated: ${text.length - MAX_TOOL_TEXT_CHARS} more characters. ` +
+      'Request a narrower page range with `pages`, or call this tool for specific pages.]',
+    truncated: true,
+  };
+}
+
 /** Execute a single tool call, returning a JSON-serializable result object. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function executeTool(name: string, args: any, ctx: ToolContext): Promise<any> {
@@ -694,8 +770,13 @@ export async function executeTool(name: string, args: any, ctx: ToolContext): Pr
     case 'read_file': {
       const rel = String(args?.path ?? '');
       const resolved = resolveBundlePath(bundlePath, rel);
-      if (path.extname(resolved).toLowerCase() !== '.md') {
-        return { error: 'Only .md files are readable' };
+      const ext = path.extname(resolved).toLowerCase();
+      if (ext !== '.md') {
+        const image = imageMimeFromExt(ext) !== null;
+        const hint = image || ext === '.pdf'
+          ? ' — use view_image to look at it, or extract_text for its text'
+          : '';
+        return { error: `Only .md files can be read with read_file${hint}.` };
       }
       let raw: string;
       try {
@@ -708,6 +789,124 @@ export async function executeTool(name: string, args: any, ctx: ToolContext): Pr
       }
       const parsed = matter(raw);
       return { path: rel, content: raw, frontmatter: parsed.data ?? {} };
+    }
+
+    case 'view_image': {
+      const rel = String(args?.path ?? '');
+      if (!rel) return { error: 'path is required' };
+      const resolved = resolveBundlePath(bundlePath, rel);
+      const ext = path.extname(resolved).toLowerCase();
+      const isPdf = ext === '.pdf';
+      if (!isPdf && imageMimeFromExt(ext) === null) {
+        return { error: 'view_image supports images and PDFs only' };
+      }
+      if (!(await modelSupportsImageInput())) {
+        return {
+          error: 'The active model does not accept image input — use extract_text instead.',
+        };
+      }
+      try {
+        await fs.access(resolved);
+      } catch {
+        return { error: `File not found: ${rel}` };
+      }
+      return {
+        attached: true,
+        path: rel,
+        kind: isPdf ? 'pdf' : 'image',
+        pages: typeof args?.pages === 'string' ? args.pages : isPdf ? '1' : undefined,
+      };
+    }
+
+    case 'extract_text': {
+      const rel = String(args?.path ?? '');
+      if (!rel) return { error: 'path is required' };
+      const resolved = resolveBundlePath(bundlePath, rel);
+      let buffer: Buffer;
+      try {
+        buffer = await fs.readFile(resolved);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { error: `File not found: ${rel}` };
+        }
+        throw err;
+      }
+      const ext = path.extname(resolved).toLowerCase();
+      const mime = imageMimeFromExt(ext);
+
+      // Image → vision transcription when possible, tesseract otherwise.
+      if (mime) {
+        const result = await ocrImage(buffer, mime, {
+          preferVision: await modelSupportsImageInput(),
+        });
+        if (!result) return { error: `No text found in image: ${rel}` };
+        const capped = capToolText(result.text);
+        return {
+          path: rel,
+          kind: 'image',
+          method: result.method,
+          text: capped.text,
+          chars: result.text.length,
+          truncated: capped.truncated,
+        };
+      }
+
+      // PDF → text layer, then OCR of rendered pages when there is no layer
+      // (or when the caller asked for specific pages).
+      if (ext === '.pdf') {
+        const doc = await extractDocument(buffer, rel);
+        const pageSpec = typeof args?.pages === 'string' ? args.pages : undefined;
+        if (!pageSpec && doc.text.trim()) {
+          const capped = capToolText(doc.text);
+          return {
+            path: rel,
+            kind: 'pdf',
+            method: 'text',
+            text: capped.text,
+            chars: doc.text.length,
+            truncated: capped.truncated,
+            pages: doc.meta.pages,
+          };
+        }
+        const result = await ocrPdfPages(buffer, {
+          pages: pageSpec,
+          maxPages: 20,
+          preferVision: await modelSupportsImageInput(),
+        });
+        if (!result || !result.text.trim()) {
+          return {
+            error:
+              'This PDF has no usable text layer and OCR found no text ' +
+              '(or pdftoppm is unavailable) — try view_image to read the pages directly.',
+          };
+        }
+        const capped = capToolText(result.text);
+        return {
+          path: rel,
+          kind: 'pdf',
+          method: result.method,
+          text: capped.text,
+          chars: result.text.length,
+          truncated: capped.truncated,
+          pages: result.totalPages,
+          rendered_pages: result.pages,
+        };
+      }
+
+      // Office / CSV / HTML / plain text → existing extraction pipeline.
+      const doc = await extractDocument(buffer, rel);
+      if (doc.meta.unsupported) {
+        return { error: `Unsupported file type: ${ext || 'unknown'}` };
+      }
+      const capped = capToolText(doc.text);
+      return {
+        path: rel,
+        kind: 'document',
+        method: 'text',
+        text: capped.text,
+        chars: doc.text.length,
+        truncated: capped.truncated,
+      };
     }
 
     case 'list_files': {
@@ -1027,6 +1226,7 @@ export async function buildSystemPrompt(
   mcpToolNames: string[] = [],
   toolNames: string[] = READONLY_TOOLS.map((t) => t.function.name),
   user?: Pick<User, 'name' | 'email'>,
+  supportsImages = false,
 ): Promise<string> {
   const bundlePath = bundle.path;
   const has = (name: string) => toolNames.includes(name);
@@ -1222,14 +1422,25 @@ export async function buildSystemPrompt(
         ]
       : []),
     '',
-    '## Uploaded documents',
-    'Documents the user uploads (PDF, DOCX, images, CSV, …) are extracted to markdown',
-    'under uploads/ with descriptive English filenames; the original filename is kept in',
-    "the frontmatter `source` field, and the content follows the frontmatter. Read a file's",
-    'uploads/*.md when the user refers to an attached document.',
-    'When a message marks an attachment as a **duplicate**, the exact same document is',
-    'already in the bundle: tell the user which existing file it is (link it) and do NOT',
-    're-import or re-analyze its content unless they explicitly ask.',
+    '## Documents and images',
+    ...(supportsImages && has('view_image')
+      ? [
+          'Images and PDFs the user attaches are embedded directly in the conversation as images',
+          '(PDFs as one image per page, in order) — read them natively; no OCR step is needed.',
+          'To look at an image or a specific PDF page already in the bundle, call',
+          'view_image(path, pages). To turn a document into text (for example to save it as a',
+          'markdown file), call extract_text — whether to transcribe is your decision, it is not',
+          'done automatically at upload.',
+        ]
+      : [
+          'Documents the user uploads are extracted to markdown under uploads/ (images and scanned',
+          'PDFs via OCR); the original filename is kept in the frontmatter `source` field. The',
+          'active model cannot see images directly, so use extract_text(path) when you need the',
+          'text of an image or PDF.',
+        ]),
+    'When a message marks an attachment as a **duplicate**, the exact same document is already',
+    'in the bundle: tell the user which existing file it is (link it) and do NOT re-import or',
+    're-analyze its content unless they explicitly ask.',
     '',
     'Always read relevant files before editing to understand the current content.',
     '',
@@ -1533,13 +1744,16 @@ router.post('/:bundleId/chat', async (req, res, next) => {
     };
 
     // Build conversation: system prompt + user-supplied history.
+    // Capability check also decides whether uploads are embedded inline.
+    const supportsImages = await modelSupportsImageInput();
     const systemPrompt = await buildSystemPrompt(
       bundle,
       [...exposedMcpTools],
       allTools.map((t) => t.function.name),
       req.user,
+      supportsImages,
     );
-    const callMessages: ChatMessage[] = [
+    let callMessages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
       ...messages,
     ];
@@ -1564,9 +1778,24 @@ router.post('/:bundleId/chat', async (req, res, next) => {
     for (let i = callMessages.length - 1; i >= 0; i--) {
       const m = callMessages[i];
       if (m?.role === 'user') {
-        callMessages[i] = { ...m, content: `${stamp}\n\n${m.content}` };
+        const content: ChatMessage['content'] =
+          typeof m.content === 'string'
+            ? `${stamp}\n\n${m.content}`
+            : [{ type: 'text', text: `${stamp}\n\n` }, ...m.content];
+        callMessages[i] = { ...m, content };
         break;
       }
+    }
+
+    // Embed image/PDF attachments inline for models that accept images. This
+    // re-runs from the message text on every turn, so a reloaded or resumed
+    // chat (persisted as text only) still shows the attachments. PDFs become
+    // one image per page — better than their flattened text layer for columns.
+    if (supportsImages) {
+      callMessages = await embedAttachments(bundle.path, callMessages, {
+        enabled: true,
+        log,
+      });
     }
 
     // Persist the new user message at the start of the turn — except in
@@ -1574,8 +1803,8 @@ router.post('/:bundleId/chat', async (req, res, next) => {
     // (persisting again would duplicate it).
     if (!resume) {
       const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
-      // Multimodal (parts) user content is not produced by this route today;
-      // persistence stores plain text only.
+      // The client sends plain text; inline image parts are added only to the
+      // LLM copy above, so the timeline stays small and reloadable.
       if (lastUserMsg && typeof lastUserMsg.content === 'string') {
         persist({ kind: 'user', content: lastUserMsg.content });
       }
@@ -1836,6 +2065,45 @@ router.post('/:bundleId/chat', async (req, res, next) => {
               tool_call_id: tc.id,
               content: JSON.stringify(result),
             });
+
+            // view_image: the tool only signals WHAT to show. The images are
+            // appended as a real user message so the model sees them without
+            // base64 data ever entering the persisted tool result/timeline.
+            const attach = result as
+              | { attached?: unknown; path?: unknown; pages?: unknown }
+              | null;
+            if (attach?.attached === true && typeof attach.path === 'string') {
+              try {
+                const loaded = await loadAttachment(bundle.path, attach.path, {
+                  pages: typeof attach.pages === 'string' ? attach.pages : undefined,
+                  maxPdfPages: 5,
+                });
+                const pageLabel =
+                  loaded.kind === 'pdf'
+                    ? ` — page(s) ${loaded.pages.map((p) => p.page).join(', ') || '?'}`
+                    : '';
+                const parts: ChatContentPart[] = [
+                  { type: 'text', text: `[${loaded.path}${pageLabel} — shown below]` },
+                ];
+                for (const page of loaded.pages) {
+                  if (page.page !== undefined) {
+                    parts.push({ type: 'text', text: `Page ${page.page}` });
+                  }
+                  parts.push({
+                    type: 'image_url',
+                    image_url: { url: imageDataUrl(page.buffer, page.mime) },
+                  });
+                }
+                callMessages.push({ role: 'user', content: parts });
+              } catch (err) {
+                callMessages.push({
+                  role: 'user',
+                  content:
+                    `[Could not display ${attach.path}: ` +
+                    `${err instanceof Error ? err.message : String(err)} — use extract_text instead.]`,
+                });
+              }
+            }
           }
           // Continue the loop — the model may issue more calls or answer.
           continue;

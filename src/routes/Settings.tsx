@@ -706,8 +706,9 @@ export function Settings({ user }: SettingsProps) {
         <p className="settings-section-hint">
           The model used for every LLM feature across all bundles — chats, digests, uploads. The list
           comes straight from the API; changes apply to new requests immediately. 📷 marks models
-          that accept images — they transcribe image uploads directly (much better OCR) instead of
-          falling back to local tesseract.
+          that accept images — image and PDF uploads are then embedded directly in the chat as
+          images (no OCR step), and the model decides whether it wants text via the extract_text
+          tool. Models without 📷 fall back to local OCR at upload time.
         </p>
         <div className="form-row">
           <label className="form-field">

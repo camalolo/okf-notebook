@@ -22,7 +22,7 @@ vi.mock('../lib/llm.js', () => ({
   modelSupportsImageInput: (...args: unknown[]) => modelSupportsImageInputMock(...args),
 }));
 
-import { sha256, slugifyFilename, findDuplicate, processUpload, makeVisionOcr, sanitizeSlug } from './upload.js';
+import { sha256, slugifyFilename, findDuplicate, processUpload, sanitizeSlug } from './upload.js';
 
 let tmpDir: string;
 
@@ -129,7 +129,28 @@ describe('findDuplicate', () => {
       source: 'report.pdf',
       chars: 100,
       pages: undefined,
+      ocr: undefined,
+      kind: 'document',
     });
+  });
+
+  it('finds an embedded asset by the hash suffix in its filename', async () => {
+    const hash = 'abcdef0123456789';
+    await fs.writeFile(path.join(tmpDir, `photo-${hash.slice(0, 10)}.png`), Buffer.from('img'));
+    const result = await findDuplicate(tmpDir, hash, 'embed');
+    expect(result).toEqual({
+      filename: `photo-${hash.slice(0, 10)}.png`,
+      source: `photo-${hash.slice(0, 10)}.png`,
+      chars: 0,
+      kind: 'image',
+      embedded: true,
+    });
+  });
+
+  it('does not mix storage modes (asset vs markdown extraction)', async () => {
+    const hash = 'abcdef0123456789';
+    await fs.writeFile(path.join(tmpDir, `photo-${hash.slice(0, 10)}.png`), Buffer.from('img'));
+    expect(await findDuplicate(tmpDir, hash, 'extract')).toBeNull();
   });
 
   it('skips non-markdown files', async () => {
@@ -153,7 +174,7 @@ describe('processUpload', () => {
 
     expect(result.duplicate).toBe(false);
     expect(result.sourceName).toBe('greeting.txt');
-    expect(result.mdPath).toBe('uploads/greeting.md');
+    expect(result.path).toBe('uploads/greeting.md');
     expect(result.hash).toBe(sha256(buf));
     expect(result.chars).toBe(content.length);
 
@@ -179,7 +200,7 @@ describe('processUpload', () => {
     // Second upload of the same content.
     const second = await processUpload(buf, 'different-name.txt', uploadsDir);
     expect(second.duplicate).toBe(true);
-    expect(second.mdPath).toBe(first.mdPath);
+    expect(second.path).toBe(first.path);
     expect(second.sourceName).toBe('different-name.txt');
     expect(second.hash).toBe(first.hash);
 
@@ -204,8 +225,8 @@ describe('processUpload', () => {
     const r1 = await processUpload(Buffer.from('content A'), 'report.txt', uploadsDir);
     const r2 = await processUpload(Buffer.from('content B'), 'report.txt', uploadsDir);
 
-    expect(r1.mdPath).toBe('uploads/report.md');
-    expect(r2.mdPath).toBe('uploads/report-2.md');
+    expect(r1.path).toBe('uploads/report.md');
+    expect(r2.path).toBe('uploads/report-2.md');
   });
 
   it('routes image uploads through OCR extraction', async () => {
@@ -223,53 +244,54 @@ describe('processUpload', () => {
     expect(parsed.content.trim()).toBe('MOCK OCR TEXT');
   });
 
-  it('prefers the vision extractor for images when provided', async () => {
+  it('keeps the raw image for inline chat embedding when the model accepts images', async () => {
     const uploadsDir = path.join(tmpDir, 'uploads');
     const binaryData = Buffer.alloc(256, 0xcd);
-    const visionText = '預約估價單\n| 項目 | 金額 |\n|---|---:|\n| 機油濾清器 | 240 |';
 
-    const result = await processUpload(binaryData, 'scan.jpg', uploadsDir, undefined, 'off', async () => visionText);
+    const result = await processUpload(binaryData, 'scan.jpg', uploadsDir, {
+      multimodal: true,
+    });
 
-    expect(result.chars).toBe(visionText.length);
-    expect(result.ocr).toBe('vision');
-    const written = await fs.readFile(path.join(uploadsDir, 'scan.md'), 'utf8');
-    const parsed = matter(written);
-    expect(parsed.data.ocr).toBe('vision');
-    expect(parsed.content.trim()).toBe(visionText);
+    expect(result.duplicate).toBe(false);
+    expect(result.embedded).toBe(true);
+    expect(result.kind).toBe('image');
+    expect(result.chars).toBe(0);
+    expect(result.path).toMatch(/^uploads\/scan-[0-9a-f]{10}\.jpg$/);
 
-    // Re-uploading the same image hits the duplicate guard and reports the
-    // stored extraction method (the UI surfaces it: "already in the bundle").
-    const dup = await processUpload(binaryData, 'scan.jpg', uploadsDir, undefined, 'off', async () => visionText);
-    expect(dup.duplicate).toBe(true);
-    expect(dup.ocr).toBe('vision');
+    // The raw bytes are stored verbatim — no OCR, no markdown file.
+    const stored = await fs.readFile(path.join(uploadsDir, path.basename(result.path)));
+    expect(stored.equals(binaryData)).toBe(true);
+    const files = await fs.readdir(uploadsDir);
+    expect(files.filter((f) => f.endsWith('.md'))).toHaveLength(0);
   });
 
-  it('falls back to tesseract when the vision extractor returns null', async () => {
+  it('dedupes embedded assets by content hash', async () => {
+    const uploadsDir = path.join(tmpDir, 'uploads');
+    const binaryData = Buffer.alloc(256, 0xcd);
+    const first = await processUpload(binaryData, 'scan.jpg', uploadsDir, { multimodal: true });
+    const second = await processUpload(binaryData, 'renamed.jpg', uploadsDir, { multimodal: true });
+
+    expect(first.duplicate).toBe(false);
+    expect(second.duplicate).toBe(true);
+    expect(second.embedded).toBe(true);
+    expect(second.path).toBe(first.path);
+    // Same content is not stored twice.
+    expect((await fs.readdir(uploadsDir)).filter((f) => !f.endsWith('.md'))).toHaveLength(1);
+  });
+
+  it('extraction mode is unaffected by existing embedded assets', async () => {
     const uploadsDir = path.join(tmpDir, 'uploads');
     const binaryData = Buffer.alloc(256, 0xef);
 
-    const result = await processUpload(binaryData, 'scan.png', uploadsDir, undefined, 'off', async () => null);
+    const embedded = await processUpload(binaryData, 'scan.png', uploadsDir, { multimodal: true });
+    const extracted = await processUpload(binaryData, 'scan.png', uploadsDir, { multimodal: false });
 
-    expect(result.chars).toBe('MOCK OCR TEXT'.length);
+    expect(embedded.embedded).toBe(true);
+    expect(extracted.embedded).toBe(false);
+    expect(extracted.ocr).toBe('tesseract');
+    expect(extracted.path).toBe('uploads/scan.md');
     const written = await fs.readFile(path.join(uploadsDir, 'scan.md'), 'utf8');
-    const parsed = matter(written);
-    expect(parsed.data.ocr).toBe('tesseract');
-    expect(parsed.content.trim()).toBe('MOCK OCR TEXT');
-  });
-
-  it('makeVisionOcr returns undefined when the model has no image input', async () => {
-    modelSupportsImageInputMock.mockResolvedValue(false);
-    expect(await makeVisionOcr()).toBeUndefined();
-    expect(modelSupportsImageInputMock).toHaveBeenCalled();
-  });
-
-  it('makeVisionOcr returns an extractor when the model supports images', async () => {
-    modelSupportsImageInputMock.mockResolvedValue(true);
-    const ocr = await makeVisionOcr();
-    expect(typeof ocr).toBe('function');
-    // The extractor delegates to visionExtractText → chatCompletion (mocked to
-    // reject) and must convert that failure into null, not throw.
-    expect(await ocr!(Buffer.from('x'), 'image/png')).toBeNull();
+    expect(matter(written).content.trim()).toBe('MOCK OCR TEXT');
   });
 
   it('preserves CSV data as a markdown table', async () => {
@@ -334,7 +356,7 @@ describe('LLM content naming', () => {
       uploadsDir,
     );
 
-    expect(result.mdPath).toBe('uploads/student-union-fees-9815819154900256.md');
+    expect(result.path).toBe('uploads/student-union-fees-9815819154900256.md');
     // Provenance preserved: original filename in frontmatter.
     const written = await fs.readFile(
       path.join(uploadsDir, 'student-union-fees-9815819154900256.md'),
@@ -353,7 +375,7 @@ describe('LLM content naming', () => {
 
     const result = await processUpload(Buffer.from(' August electricity '), 'bill.csv', uploadsDir);
 
-    expect(result.mdPath).toBe('uploads/electricity-bill-august-2026.md');
+    expect(result.path).toBe('uploads/electricity-bill-august-2026.md');
   });
 
   it('falls back to the original filename when the LLM fails', async () => {
@@ -362,7 +384,7 @@ describe('LLM content naming', () => {
 
     const result = await processUpload(Buffer.from('hello'), 'my-report.txt', uploadsDir);
 
-    expect(result.mdPath).toBe('uploads/my-report.md');
+    expect(result.path).toBe('uploads/my-report.md');
   });
 
   it('falls back when the LLM returns only junk', async () => {
@@ -371,7 +393,7 @@ describe('LLM content naming', () => {
 
     const result = await processUpload(Buffer.from('hello'), 'my-report.txt', uploadsDir);
 
-    expect(result.mdPath).toBe('uploads/my-report.md');
+    expect(result.path).toBe('uploads/my-report.md');
   });
 
   it('does not call the LLM for duplicate uploads (short-circuit)', async () => {
@@ -384,6 +406,6 @@ describe('LLM content naming', () => {
     expect(dup.duplicate).toBe(true);
     expect(llmChatCompletion).not.toHaveBeenCalled();
     // Points at the previously-written file, not a new one.
-    expect(dup.mdPath).toBe('uploads/doc.md');
+    expect(dup.path).toBe('uploads/doc.md');
   });
 });

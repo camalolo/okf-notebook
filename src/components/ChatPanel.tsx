@@ -290,6 +290,10 @@ function formatToolCall(tc: ToolCallInfo): ToolCallLabel {
     case 'listFiles':
     case 'glob':
       return { icon: '📁', text: 'List files' };
+    case 'extract_text':
+      return { icon: '📝', text: path ? `Extract text: ${path}` : 'Extract text' };
+    case 'view_image':
+      return { icon: '🖼️', text: path ? `View image: ${path}` : 'View image' };
     case 'edit_file':
       return { icon: '✏️', text: path ? `Edit ${path}` : 'Edit file' };
     case 'undo_edit':
@@ -1346,10 +1350,19 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
         attachmentNote = ok
           .map((a) => {
             if (!a.duplicate) {
+              if (a.embedded) {
+                const what = a.kind === 'pdf'
+                  ? `PDF, ${a.pages ? `${a.pages} page${a.pages === 1 ? '' : 's'}` : 'all pages'} rendered as images`
+                  : 'image';
+                return `📎 Attached: ${a.sourceName} → ${a.path} (${what}, embedded in this message)`;
+              }
               const ocr = a.ocr ? ` (${a.ocr} OCR, ${a.chars.toLocaleString()} chars)` : '';
-              return `📎 Attached: ${a.sourceName} → ${a.mdPath}${ocr}`;
+              return `📎 Attached: ${a.sourceName} → ${a.path}${ocr}`;
             }
-            return `📎 Duplicate upload: "${a.sourceName}" is already in this bundle at ${a.mdPath} (unchanged, not re-imported). Inform the user and reference the existing file.`;
+            if (a.embedded) {
+              return `📎 Duplicate upload: "${a.sourceName}" is already in this bundle at ${a.path} (embedded in this message, not re-imported). Inform the user and reference the existing file.`;
+            }
+            return `📎 Duplicate upload: "${a.sourceName}" is already in this bundle at ${a.path} (unchanged, not re-imported). Inform the user and reference the existing file.`;
           })
           .join('\n') + '\n\n';
       }
@@ -1373,10 +1386,12 @@ export function ChatPanel({ bundleId, bundleName, bundleIcon, onFilesChanged, on
       setUploadNotices([
         ...ok.map((a) =>
           a.duplicate
-            ? `⚠️ "${a.sourceName}" is already in the bundle — ${a.mdPath} (unchanged, not re-imported)`
-            : a.ocr
-              ? `✓ "${a.sourceName}" → ${a.mdPath} · ${a.ocr} OCR, ${a.chars.toLocaleString()} chars`
-              : `✓ "${a.sourceName}" → ${a.mdPath}`,
+            ? `⚠️ "${a.sourceName}" is already in the bundle — ${a.path} (unchanged, not re-imported)`
+            : a.embedded
+              ? `✓ "${a.sourceName}" → ${a.path} · ${a.kind === 'pdf' ? `PDF, ${a.pages ? `${a.pages} pages` : 'all pages'}` : 'image'} attached inline`
+              : a.ocr
+                ? `✓ "${a.sourceName}" → ${a.path} · ${a.ocr} OCR, ${a.chars.toLocaleString()} chars`
+                : `✓ "${a.sourceName}" → ${a.path}`,
         ),
         ...failureNotices,
       ]);

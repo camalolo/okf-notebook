@@ -18,6 +18,8 @@ describe('chat tool lists (regression: git tools silently unplugged in 6cb3ac3)'
     expect(names(READONLY_TOOLS)).toEqual([
       'read_file',
       'list_files',
+      'view_image',
+      'extract_text',
       'eval_maths',
       'web_search',
       'web_fetch',
