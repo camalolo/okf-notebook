@@ -585,9 +585,33 @@ it picked is surfaced in the result as `provider: "proxy:<name>"`. A single
 429 is retried once per `Retry-After` (capped at 5s). Keyed direct providers
 remain as fallback (skipped without an env key, runtime errors fall through):
 `EXA_API_KEY`, `TAVILY_API_KEY`, `TINYFISH_API_KEY`, `SERPER_API_KEY`. The
-chain lives in `server/lib/web-search.ts`. Note that snippets are thin: only
-exa (fallback) returns page text, capped at 2,000 chars — anything beyond
-skimming needs `web_fetch`.
+chain lives in `server/lib/web-search.ts`.
+
+**Proxy extras exposed through the tool** (see the llm-proxy spec):
+
+- Request params: `sites` / `exclude_sites` (normalized domain lists, path
+  prefixes like `example.com/blog` allowed), `date` (`day|week|month|year`) or
+  `date_from`+`date_to` (`YYYY-MM-DD`, explicit wins over `date`), `date_strict`
+  (drop undated/out-of-window hits), snippet length via `detail`
+  (`short|medium|long` → 250/600/1200) or `snippet_length` (120–2000,
+  overrides `detail`), and `num_results` up to 50 (`SEARCH_MAX_RESULTS`
+  proxy-side).
+  Inputs are validated locally (same rules as the proxy) before any request.
+- Response: results are ranked/deduped 400–600 char answer-focused snippets
+  carrying `score`, `relevance`, `type`, `source_quality`, `snippet_type`,
+  `provider`, `published?` and `cluster_size?`, plus top-level `count`,
+  `limit`, `stats?`, `filters?` (echoed values, `applied`/`applied_by`, notes,
+  truncation) and `empty_reason?` (`no_relevant_results` is an honest 200
+  empty set — no fallback provider is tried).
+- Error semantics: proxy `400` (malformed filter/request) is returned
+  immediately; `422 filters_unsupported` may still be retried against a
+  capable direct provider; `502`/network/429 falls through as before.
+- Direct fallbacks are **filter-aware**: Exa/Tavily receive domain + date
+  params (Tavily uses advanced search + `chunks_per_source: 3` like the proxy;
+  Exa's text cap scales with the snippet window); TinyFish/Serper are skipped
+  when sites/dates are requested. A filtered request never silently degrades
+  to unfiltered results. Use `web_fetch` to read the full page when the
+  snippet is not enough.
 
 ### Web fetch (`web_fetch` built-in tool)
 

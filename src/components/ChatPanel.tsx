@@ -309,8 +309,23 @@ function formatToolCall(tc: ToolCallInfo): ToolCallLabel {
     case 'git_commit':
     case 'commit':
       return { icon: '🌿', text: str('message') ? `Commit: ${trunc(str('message'), 50)}` : 'Commit' };
-    case 'web_search':
-      return { icon: '🔍', text: `Search: "${trunc(str('query'), 50)}"` };
+    case 'web_search': {
+      const rawSites = args.sites;
+      const sites = Array.isArray(rawSites)
+        ? rawSites.filter((s): s is string => typeof s === 'string')
+        : typeof rawSites === 'string'
+          ? rawSites.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      const date = str('date') || str('date_from') || str('date_to');
+      const suffix = [
+        sites.length ? `on ${sites.slice(0, 2).join(', ')}${sites.length > 2 ? '…' : ''}` : '',
+        date ? `(${date})` : '',
+      ].filter(Boolean).join(' ');
+      return {
+        icon: '🔍',
+        text: `Search: "${trunc(str('query'), 50)}"${suffix ? ` ${suffix}` : ''}`,
+      };
+    }
     case 'erc20_balances': {
       const addr = str('address');
       const short = addr ? `${addr.slice(0, 8)}…${addr.slice(-6)}` : 'address';

@@ -1,12 +1,12 @@
 /**
  * Tests for the inference proxy's search/scrape client: base-URL derivation
- * from LLM_BASE_URL (or SEARCH_PROXY_URL), request shapes, auth headers, the
- * single bounded 429 retry, and error propagation. No network — fetch is
- * stubbed.
+ * from LLM_BASE_URL (or SEARCH_PROXY_URL), request shapes (filters/snippet
+ * controls), auth headers, the single bounded 429 retry, rich response
+ * mapping, typed errors and error propagation. No network — fetch is stubbed.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { proxyScrape, proxySearch, searchProxyBase } from './search-proxy.js';
+import { SearchProxyError, proxyScrape, proxySearch, searchProxyBase } from './search-proxy.js';
 
 const ENV_KEYS = [
   'LLM_BASE_URL',
@@ -84,7 +84,7 @@ describe('proxySearch', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const out = await proxySearch('prix bitcoin', 5);
+    const out = await proxySearch('prix bitcoin', { limit: 5 });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
@@ -92,22 +92,151 @@ describe('proxySearch', () => {
     expect(url.toString()).toBe('http://127.0.0.1:3003/api/search?q=prix+bitcoin&limit=5');
     expect((init.headers as Record<string, string>).Authorization).toBeUndefined(); // no key → none sent
     expect(out.provider).toBe('tinyfish');
+    expect(out.count).toBe(2);
     expect(out.results).toEqual([
       { title: 'BTC', url: 'https://x.example/', snippet: 's' },
       { title: 'partial', url: '', snippet: '' },
     ]);
   });
 
-  it('clamps limit to the API range (1–20) and sends the bearer key when set', async () => {
+  it('clamps limit to 1–50 and sends the bearer key when set', async () => {
     process.env.SEARCH_API_KEY = 'ik-test';
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ results: [] }));
     vi.stubGlobal('fetch', fetchMock);
 
-    await proxySearch('q', 50);
+    await proxySearch('q', { limit: 500 });
 
     const [url, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
-    expect(url.searchParams.get('limit')).toBe('20');
+    expect(url.searchParams.get('limit')).toBe('50');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer ik-test');
+  });
+
+  it('serializes site/date filters and snippet controls', async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      void input;
+      return jsonResponse({ results: [] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await proxySearch('q', {
+      limit: 12,
+      sites: ['example.com', 'github.com'],
+      excludeSites: ['reddit.com'],
+      dateFrom: '2026-01-01',
+      dateTo: '2026-06-30',
+      dateStrict: true,
+      detail: 'long',
+    });
+
+    const [url] = fetchMock.mock.calls[0] as [URL];
+    expect(url.searchParams.get('q')).toBe('q');
+    expect(url.searchParams.get('limit')).toBe('12');
+    expect(url.searchParams.get('sites')).toBe('example.com,github.com');
+    expect(url.searchParams.get('exclude_sites')).toBe('reddit.com');
+    expect(url.searchParams.get('date_from')).toBe('2026-01-01');
+    expect(url.searchParams.get('date_to')).toBe('2026-06-30');
+    expect(url.searchParams.get('date_strict')).toBe('true');
+    expect(url.searchParams.get('detail')).toBe('long');
+    expect(url.searchParams.get('date')).toBeNull();
+
+    // snippet_length wins over detail; relative date passes through.
+    await proxySearch('q', { date: 'week', detail: 'short', snippetLength: 900 });
+    const [url2] = fetchMock.mock.calls[1] as [URL];
+    expect(url2.searchParams.get('date')).toBe('week');
+    expect(url2.searchParams.get('snippet_length')).toBe('900');
+    expect(url2.searchParams.get('detail')).toBeNull();
+  });
+
+  it('maps rich ranking metadata, stats, filters and empty_reason', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        query: 'q',
+        provider: 'tavily',
+        count: 1,
+        limit: 8,
+        results: [
+          {
+            title: 'T',
+            url: 'https://example.com/a',
+            snippet: 'S',
+            score: 0.87,
+            relevance: 0.9,
+            type: 'docs',
+            source_quality: 'high',
+            snippet_type: 'list',
+            provider: 'tavily',
+            published: '2026-12-01',
+            cluster_size: 2,
+          },
+        ],
+        stats: {
+          input: 10,
+          returned: 1,
+          dropped_relevance: 4,
+          dropped_date: 0,
+          dropped_diversity: 3,
+          duplicates: 2,
+          clusters: 1,
+          relevance_floor: 0.1,
+          date_mode: 'soft',
+          max_per_domain: 2,
+        },
+        filters: {
+          sites: ['example.com'],
+          applied: true,
+          applied_by: { sites: true },
+          date_mode: 'soft',
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await proxySearch('q', { limit: 8 });
+
+    expect(out).toMatchObject({
+      query: 'q',
+      provider: 'tavily',
+      count: 1,
+      limit: 8,
+      results: [
+        {
+          title: 'T',
+          url: 'https://example.com/a',
+          snippet: 'S',
+          score: 0.87,
+          relevance: 0.9,
+          type: 'docs',
+          source_quality: 'high',
+          snippet_type: 'list',
+          provider: 'tavily',
+          published: '2026-12-01',
+          cluster_size: 2,
+        },
+      ],
+      stats: { input: 10, returned: 1, dropped_relevance: 4, relevance_floor: 0.1 },
+      filters: { sites: ['example.com'], applied: true, applied_by: { sites: true } },
+    });
+  });
+
+  it('passes empty_reason through for an honest empty result set', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        query: 'q',
+        provider: 'exa',
+        count: 0,
+        results: [],
+        empty_reason: 'no_relevant_results',
+        stats: { input: 10, returned: 0, dropped_relevance: 10 },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await proxySearch('q', { limit: 5 });
+
+    expect(out.results).toEqual([]);
+    expect(out.count).toBe(0);
+    expect(out.empty_reason).toBe('no_relevant_results');
+    expect(out.stats?.dropped_relevance).toBe(10);
   });
 
   it('retries once on 429 honoring Retry-After', async () => {
@@ -117,17 +246,47 @@ describe('proxySearch', () => {
       .mockResolvedValueOnce(jsonResponse({ results: [{ title: 'ok' }], provider: 'exa' }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const out = await proxySearch('q', 5);
+    const out = await proxySearch('q', { limit: 5 });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(out.results[0]?.title).toBe('ok');
+  });
+
+  it('throws a typed error on 422 filters_unsupported', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(
+        {
+          error: {
+            code: 'filters_unsupported',
+            message: 'No enabled search provider can honor the requested filter(s): sites',
+            unsupported_filters: ['sites'],
+          },
+        },
+        422,
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let err: unknown;
+    try {
+      await proxySearch('q', { limit: 5, sites: ['example.com'] });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(SearchProxyError);
+    const e = err as SearchProxyError;
+    expect(e.status).toBe(422);
+    expect(e.code).toBe('filters_unsupported');
+    expect(e.unsupportedFilters).toEqual(['sites']);
+    expect(e.message).toContain('can honor the requested filter');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('throws on 502 so the caller can fall through', async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ error: 'all providers failed' }, 502));
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(proxySearch('q', 5)).rejects.toThrow(/502/);
+    await expect(proxySearch('q', { limit: 5 })).rejects.toThrow(/502/);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

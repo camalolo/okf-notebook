@@ -292,14 +292,64 @@ const WEB_SEARCH_TOOL: ToolDefinition = {
   function: {
     name: 'web_search',
     description:
-      'Search the web. Returns { query, provider, results: [{ title, url, snippet, content? }] }. ' +
+      'Search the web for current information. Returns ranked, deduplicated results: ' +
+      '{ query, provider, count, limit, results: [{ title, url, snippet, score?, relevance?, type?, ' +
+      'source_quality?, snippet_type?, provider?, published?, cluster_size? }], stats?, filters?, empty_reason? }. ' +
+      'Snippets are answer-focused 400–600 char passages (tune with detail); low-relevance hits are dropped ' +
+      '(empty results with empty_reason is an honest no-match, not an error). ' +
+      'Filter by site: sites/exclude_sites (domains, path prefixes like "example.com/blog" allowed); by date: ' +
+      'date (relative day/week/month/year) or date_from+date_to (YYYY-MM-DD, wins over date) — soft by default, ' +
+      'date_strict drops undated/out-of-window hits. ' +
       'Served by the search proxy (server-side provider failover, e.g. "proxy:tavily"); ' +
-      'falls back to directly-configured search APIs (exa, tavily, tinyfish, serper) when unavailable.',
+      'falls back to directly-configured search APIs (exa, tavily, tinyfish, serper) when unavailable. ' +
+      'Use web_fetch to read a source page and verify facts.',
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'The search query.' },
-        num_results: { type: 'number', description: 'Number of results (default 5, max 10).' },
+        num_results: {
+          type: 'number',
+          description: 'Number of results to request (default 5, max 50).',
+        },
+        sites: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Restrict results to these domains (e.g. ["arxiv.org", "github.com"]; ' +
+            'pasted URLs and path prefixes like "example.com/blog" are normalized).',
+        },
+        exclude_sites: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Exclude these domains from results.',
+        },
+        date: {
+          type: 'string',
+          enum: ['day', 'week', 'month', 'year'],
+          description: 'Relative publication-date window (soft unless date_strict).',
+        },
+        date_from: {
+          type: 'string',
+          description: 'Publication-date lower bound, YYYY-MM-DD (wins over date).',
+        },
+        date_to: {
+          type: 'string',
+          description: 'Publication-date upper bound, YYYY-MM-DD.',
+        },
+        date_strict: {
+          type: 'boolean',
+          description:
+            'Enforce the date window: drop results without a publication date or outside the range.',
+        },
+        detail: {
+          type: 'string',
+          enum: ['short', 'medium', 'long'],
+          description: 'Snippet length: short (~250), medium (~600, default), long (~1200 chars).',
+        },
+        snippet_length: {
+          type: 'number',
+          description: 'Target max snippet chars (120–2000); overrides detail.',
+        },
       },
       required: ['query'],
     },
@@ -932,8 +982,17 @@ export async function executeTool(name: string, args: any, ctx: ToolContext): Pr
     case 'web_search': {
       const query = String(args?.query ?? '');
       if (!query) return { error: 'query is required' };
-      const numResults = Number(args?.num_results) || 5;
-      return webSearch(query, numResults);
+      return webSearch(query, {
+        numResults: args?.num_results !== undefined ? Number(args.num_results) : undefined,
+        sites: args?.sites,
+        excludeSites: args?.exclude_sites,
+        date: typeof args?.date === 'string' ? args.date : undefined,
+        dateFrom: typeof args?.date_from === 'string' ? args.date_from : undefined,
+        dateTo: typeof args?.date_to === 'string' ? args.date_to : undefined,
+        dateStrict: args?.date_strict === true || args?.date_strict === 'true',
+        detail: typeof args?.detail === 'string' ? args.detail : undefined,
+        snippetLength: args?.snippet_length !== undefined ? Number(args.snippet_length) : undefined,
+      });
     }
 
     case 'web_fetch': {
@@ -1346,14 +1405,16 @@ export async function buildSystemPrompt(
     '',
     ...(has('web_fetch')
       ? [
-          'You also have web_search (quick web searches) and web_fetch (read a web page\'s full',
+          'You also have web_search (ranked web search with site/date filters, snippet-length control',
+          'and source-quality/published-date metadata) and web_fetch (read a web page\'s full',
           'text by URL — verify facts against the actual page, not just a search snippet) tools,',
           'and an eval_maths tool for exact calculations — ALWAYS call eval_maths for arithmetic',
           'beyond trivial mental math instead of guessing: it is exact (no floating-point errors)',
           'and free.',
         ]
       : [
-          'You also have access to a web_search tool for quick web searches, and an eval_maths',
+          'You also have access to a web_search tool (ranked web search with site/date filters,',
+          'snippet-length control and source-quality/published-date metadata), and an eval_maths',
           'tool for exact calculations — ALWAYS call eval_maths for arithmetic beyond trivial',
           'mental math instead of guessing: it is exact (no floating-point errors) and free.',
         ]),
