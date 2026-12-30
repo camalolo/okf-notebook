@@ -14,6 +14,10 @@ export interface User {
 export interface DigestConfig {
   /** Daily digest for this bundle. `undefined`/`true` = enabled (default). */
   enabled?: boolean;
+  /** Run every N days instead of daily (1 = daily, the default). */
+  intervalDays?: number;
+  /** YYYY-MM-DD anchor: run on this date and every N days after it (unset = counted from the last run). */
+  startFrom?: string;
   /**
    * OKF maintenance pass before the digest: the LLM organizes, deduplicates,
    * and validates the .md files against OKF.md, then commits the changes.

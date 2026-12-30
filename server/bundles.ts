@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BUNDLES_FILE } from './config.js';
+import { BUNDLES_FILE, DIGEST_INTERVAL_DAYS_MIN, DIGEST_INTERVAL_DAYS_MAX } from './config.js';
 import type { BundleConfig, DigestConfig } from './config.js';
 import type { User } from './config.js';
 import { OKF_SPEC } from './lib/okf-template.js';
@@ -9,6 +9,15 @@ import { agentsTemplate } from './lib/agents-template.js';
 import { getSettings, expandHome, DEFAULT_NOTEBOOKS_ROOT } from './settings.js';
 
 const BUNDLES_PATH = fileURLToPath(BUNDLES_FILE);
+
+/** Whether `s` is a real calendar date in `YYYY-MM-DD` form (rejects e.g. 2026-02-31). */
+function isCalendarDate(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === mo - 1 && date.getUTCDate() === d;
+}
 
 /**
  * Resolve the configured notebooks root (Settings → "Notebooks root") to an
@@ -130,14 +139,38 @@ export function sanitizeDigest(raw: unknown): DigestConfig | undefined {
   if (typeof raw !== 'object') {
     throw new BundleError('digest must be an object', 'INVALID_DIGEST');
   }
-  const { enabled, cleanup, research, googleUser } = raw as {
+  const { enabled, cleanup, research, googleUser, intervalDays, startFrom: startFromRaw } = raw as {
     enabled?: unknown;
     cleanup?: unknown;
     research?: unknown;
     googleUser?: unknown;
+    intervalDays?: unknown;
+    startFrom?: unknown;
   };
   if (enabled !== undefined && typeof enabled !== 'boolean') {
     throw new BundleError('digest.enabled must be a boolean', 'INVALID_DIGEST');
+  }
+  let days: number | undefined;
+  if (intervalDays !== undefined && intervalDays !== null) {
+    if (
+      typeof intervalDays !== 'number' ||
+      !Number.isInteger(intervalDays) ||
+      intervalDays < DIGEST_INTERVAL_DAYS_MIN ||
+      intervalDays > DIGEST_INTERVAL_DAYS_MAX
+    ) {
+      throw new BundleError(
+        `digest.intervalDays must be an integer between ${DIGEST_INTERVAL_DAYS_MIN} and ${DIGEST_INTERVAL_DAYS_MAX}`,
+        'INVALID_DIGEST',
+      );
+    }
+    days = intervalDays;
+  }
+  let startFrom: string | undefined;
+  if (startFromRaw !== undefined && startFromRaw !== null && startFromRaw !== '') {
+    if (typeof startFromRaw !== 'string' || !isCalendarDate(startFromRaw)) {
+      throw new BundleError('digest.startFrom must be a YYYY-MM-DD calendar date', 'INVALID_DIGEST');
+    }
+    startFrom = startFromRaw;
   }
   if (cleanup !== undefined && typeof cleanup !== 'boolean') {
     throw new BundleError('digest.cleanup must be a boolean', 'INVALID_DIGEST');
@@ -154,6 +187,8 @@ export function sanitizeDigest(raw: unknown): DigestConfig | undefined {
   }
   return {
     ...(enabled !== undefined ? { enabled } : {}),
+    ...(days !== undefined ? { intervalDays: days } : {}),
+    ...(startFrom ? { startFrom } : {}),
     ...(cleanup !== undefined ? { cleanup } : {}),
     ...(research !== undefined ? { research } : {}),
     ...(user ? { googleUser: user } : {}),

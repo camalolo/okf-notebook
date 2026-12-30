@@ -2,6 +2,23 @@ export interface DigestConfig {
   /** Daily digest for this bundle. `undefined`/`true` = enabled (default). */
   enabled?: boolean;
   /**
+   * Run the digest every N days instead of daily. `undefined`/1 = daily
+   * (default); the UI offers 2, 4, 7, 15, 30 (any integer 1–30 is accepted).
+   * Without `startFrom` the interval is measured from the bundle's last run
+   * (lastrun.json); with it the days are fixed (see startFrom). Still at the
+   * global DIGEST_CRON time — a missed day is caught up at the next tick.
+   * The review horizon widens to N days accordingly.
+   */
+  intervalDays?: number;
+  /**
+   * `YYYY-MM-DD` anchor for the schedule: the digest runs on that date and
+   * every `intervalDays` after it (e.g. a Monday for "every 7 days" = always
+   * Monday). Nothing runs before the date, and a missed day is caught up at
+   * the next tick without shifting the phase. Unset = counted from the last
+   * run instead.
+   */
+  startFrom?: string;
+  /**
    * Run an OKF maintenance pass before the daily digest: the LLM organizes,
    * deduplicates, and validates the .md files against the bundle's OKF.md
    * spec, then commits the changes before the digest review runs.
@@ -122,6 +139,9 @@ export const DIGEST_TO = process.env.DIGEST_TO || '';
 export const DIGEST_FROM = process.env.DIGEST_FROM || '';
 export const DIGEST_CRON = process.env.DIGEST_CRON || '0 8 * * *';
 export const DIGEST_TZ = process.env.DIGEST_TZ || TIMEZONE;
+/** Accepted range for the per-bundle `digest.intervalDays` (validated in sanitizeDigest). */
+export const DIGEST_INTERVAL_DAYS_MIN = 1;
+export const DIGEST_INTERVAL_DAYS_MAX = 30;
 /** Local SMTP relay for digest emails (unauthenticated submission). */
 export const DIGEST_SMTP_HOST = process.env.DIGEST_SMTP_HOST || '127.0.0.1';
 export const DIGEST_SMTP_PORT = process.env.DIGEST_SMTP_PORT ? parseInt(process.env.DIGEST_SMTP_PORT) : 25;

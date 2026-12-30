@@ -382,10 +382,21 @@ compact/retitle and tests).
 ### Daily digest (`server/lib/digest.ts`, `server/lib/scheduler.ts`)
 
 Per-bundle config lives in `bundles.json` as
-`digest?: { enabled?, cleanup?, research?, googleUser? }`
+`digest?: { enabled?, intervalDays?, startFrom?, cleanup?, research?, googleUser? }`
 (Settings → "Digest…" per bundle; `GET /api/notebook/mcps` feeds the Google
 account dropdown from `listWorkspaceUsers()`). `enabled: false` skips the
-bundle in the scheduler. `cleanup: true` runs the OKF maintenance pass
+bundle in the scheduler. `intervalDays` (1 = daily, the default; UI offers
+2/4/7/15/30, server accepts any integer 1–30) runs it every N days instead.
+`startFrom` (`YYYY-MM-DD`, optional) anchors the schedule: the digest runs on
+that date and every `intervalDays` after it — fixed weekdays (Monday + 7 =
+always Monday), nothing before the date, missed days caught up at the next
+tick without shifting the phase. Without `startFrom` the interval is counted
+from the bundle's `lastrun.json` stamp. Both are evaluated by `isDigestDue()`
+in `scheduler.ts`; `nextDigestDay()` is the matching "when next" helper (used
+in the tick log). A manual `--run-digest` counts as a run. The review horizon
+widens from "next 24 hours" to N days in the prompt and decision-tool
+descriptions. The time of day stays global. `cleanup: true` runs the OKF
+maintenance pass
 first (see below). `research: true` runs the knowledge-verification pass
 after cleanup (see below). `googleUser` (an email with Workspace tokens on disk)
 gives the digest read-only `gw_` tools (calendar + mail subset) routed to that

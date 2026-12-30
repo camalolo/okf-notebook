@@ -114,6 +114,30 @@ describe('sanitizeDigest', () => {
     expect(sanitizeDigest({ enabled: true, googleUser: '' })).toEqual({ enabled: true });
   });
 
+  it('keeps a valid intervalDays (1–30) and rejects anything else', () => {
+    expect(sanitizeDigest({ enabled: true, intervalDays: 8 })).toEqual({ enabled: true, intervalDays: 8 });
+    expect(sanitizeDigest({ intervalDays: 1 })).toEqual({ intervalDays: 1 });
+    expect(sanitizeDigest({ intervalDays: 30 })).toEqual({ intervalDays: 30 });
+    expect(sanitizeDigest({ intervalDays: null })).toEqual({});
+    for (const bad of [0, 31, -1, 2.5, '8', true]) {
+      expect(() => sanitizeDigest({ intervalDays: bad })).toThrow(BundleError);
+      expect(() => sanitizeDigest({ intervalDays: bad })).toThrow(/intervalDays/);
+    }
+  });
+
+  it('keeps a valid startFrom calendar date and rejects anything else', () => {
+    expect(sanitizeDigest({ intervalDays: 7, startFrom: '2027-01-04' })).toEqual({
+      intervalDays: 7,
+      startFrom: '2027-01-04',
+    });
+    expect(sanitizeDigest({ startFrom: '' })).toEqual({});
+    expect(sanitizeDigest({ startFrom: null })).toEqual({});
+    for (const bad of ['2026-02-31', '2026-2-3', 'next monday', 20270104, true]) {
+      expect(() => sanitizeDigest({ startFrom: bad })).toThrow(BundleError);
+      expect(() => sanitizeDigest({ startFrom: bad })).toThrow(/startFrom/);
+    }
+  });
+
   it('rejects malformed input', () => {
     expect(() => sanitizeDigest('nope')).toThrow(BundleError);
     expect(() => sanitizeDigest({ enabled: 'yes' })).toThrow(BundleError);

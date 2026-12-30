@@ -32,6 +32,24 @@ interface AddFormState {
 
 const EMPTY_FORM: AddFormState = { path: '', name: '', icon: '📚', description: '' };
 
+/** Frequencies offered for a bundle's digest (`digest.intervalDays`). 1 = daily (default). */
+const DIGEST_INTERVAL_OPTIONS = [1, 2, 4, 7, 15, 30];
+
+/** Option label for a digest frequency: "Daily", "Every 2 days", … */
+function digestIntervalLabel(days: number): string {
+  return days === 1 ? 'Daily' : `Every ${days} days`;
+}
+
+/**
+ * Dropdown options: the curated list, plus the current value when it is
+ * outside it (hand-edited bundles.json — the server accepts any 1–30), so
+ * the select never silently shows a different frequency than the saved one.
+ */
+function digestIntervalOptions(current: number): number[] {
+  const cur = Number.isInteger(current) && current >= 1 ? current : 1;
+  return DIGEST_INTERVAL_OPTIONS.includes(cur) ? DIGEST_INTERVAL_OPTIONS : [cur, ...DIGEST_INTERVAL_OPTIONS].sort((a, b) => a - b);
+}
+
 interface McpFormState {
   name: string;
   command: string;
@@ -604,6 +622,8 @@ export function Settings({ user }: SettingsProps) {
     setThinkingDraft(b.thinking === 'on' ? 'on' : 'off');
     setDigestDraft({
       enabled: b.digest?.enabled !== false,
+      intervalDays: b.digest?.intervalDays ?? 1,
+      startFrom: b.digest?.startFrom ?? '',
       cleanup: b.digest?.cleanup === true,
       research: b.digest?.research === true,
       googleUser: b.digest?.googleUser ?? '',
@@ -619,6 +639,8 @@ export function Settings({ user }: SettingsProps) {
         thinking: thinkingDraft,
         digest: {
           enabled: digestDraft.enabled !== false,
+          intervalDays: digestDraft.intervalDays ?? 1,
+          ...(digestDraft.startFrom ? { startFrom: digestDraft.startFrom } : {}),
           cleanup: digestDraft.cleanup === true,
           research: digestDraft.research === true,
           ...(digestDraft.googleUser ? { googleUser: digestDraft.googleUser } : {}),
@@ -1062,6 +1084,12 @@ export function Settings({ user }: SettingsProps) {
                     </span>
                     <span className="bundle-list-access">
                       Digest: {b.digest?.enabled === false ? 'off' : 'on'}
+                      {b.digest?.enabled !== false && (b.digest?.intervalDays ?? 1) > 1
+                        ? ` · every ${b.digest?.intervalDays} days`
+                        : ''}
+                      {b.digest?.enabled !== false && b.digest?.startFrom
+                        ? ` · from ${b.digest.startFrom}`
+                        : ''}
                       {b.digest?.cleanup ? ' · OKF cleanup: on' : ''}
                       {b.digest?.research ? ' · research: on' : ''}
                       {b.digest?.googleUser ? ` · Google: ${b.digest.googleUser}` : ''}
@@ -1334,7 +1362,43 @@ export function Settings({ user }: SettingsProps) {
                           setDigestDraft((prev) => ({ ...prev, enabled: e.target.checked }))
                         }
                       />
-                      <span>Run the daily digest for this bundle</span>
+                      <span>Run the digest for this bundle</span>
+                    </label>
+                    <label className="form-field">
+                      <span className="form-label">Frequency</span>
+                      <select
+                        className="form-input"
+                        value={digestDraft.intervalDays ?? 1}
+                        onChange={(e) =>
+                          setDigestDraft((prev) => ({ ...prev, intervalDays: Number(e.target.value) }))
+                        }
+                        disabled={digestSaving || digestDraft.enabled === false}
+                      >
+                        {digestIntervalOptions(digestDraft.intervalDays ?? 1).map((d) => (
+                          <option key={d} value={d}>
+                            {digestIntervalLabel(d)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="form-field">
+                      <span className="form-label">Starting from</span>
+                      <input
+                        type="date"
+                        className="form-input"
+                        value={digestDraft.startFrom ?? ''}
+                        onChange={(e) =>
+                          setDigestDraft((prev) => ({ ...prev, startFrom: e.target.value }))
+                        }
+                        disabled={digestSaving || digestDraft.enabled === false}
+                      />
+                      <span className="settings-section-hint">
+                        Optional. Pins which day the cycle falls on: the digest runs on this
+                        date and every N days after it (pick a Monday for &ldquo;every 7
+                        days&rdquo; = every Monday). Nothing runs before this date; a missed day
+                        is caught up at the next morning without shifting the day. Empty =
+                        counted from the previous run.
+                      </span>
                     </label>
                     <label className="mcp-check">
                       <input
@@ -1386,7 +1450,10 @@ export function Settings({ user }: SettingsProps) {
                     </label>
                     <span className="settings-section-hint">
                       The digest runs every morning and emails anything needing attention
-                      within 24 hours. The optional cleanup pass runs first: the LLM
+                      within 24 hours — or, with a multi-day frequency, everything in the
+                      next N days. A missed day (server down) is caught up at the next run;
+                      a manual <code>--run-digest</code> counts as a run and restarts the
+                      count. The optional cleanup pass runs first: the LLM
                       organizes, deduplicates, and validates the .md files against the
                       bundle's OKF.md spec and commits the changes (as "Notebook
                       Maintenance") before the digest review. The optional research pass

@@ -1,7 +1,7 @@
 /**
  * Daily digest runner: for a single bundle, ask the LLM to scan for anything
- * actionable within the next 24 hours and either send an email summary or
- * stay silent.
+ * actionable within the next 24 hours (or the bundle's every-N-days interval,
+ * see `digest.intervalDays`) and either send an email summary or stay silent.
  *
  * Optional pre-review phases (both opt-in per bundle, both never throwing —
  * a phase failure is recorded and the digest proceeds):
@@ -46,84 +46,106 @@ const DATA_DIR = path.resolve(import.meta.dirname, '..', '..', 'data', 'digests'
 const SKIP_DIGEST = 'skip_digest';
 const SEND_DIGEST = 'send_digest';
 
-const SKIP_DIGEST_TOOL: ToolDefinition = {
-  type: 'function',
-  function: {
-    name: SKIP_DIGEST,
-    description:
-      'Signal that nothing in this notebook needs attention within the next 24 hours. ' +
-      'No email will be sent. Call this when your review is complete and nothing is actionable.',
-    parameters: {
-      type: 'object',
-      properties: {},
-    },
-  },
-};
+/**
+ * The review horizon as a prompt phrase. A bundle on an every-N-days schedule
+ * (`digest.intervalDays`) is reviewed over N days, not just the next 24 hours
+ * — otherwise 7 of every 8 days would never be looked at.
+ */
+function horizonLabel(intervalDays: number): string {
+  return intervalDays > 1 ? `${intervalDays} days` : '24 hours';
+}
 
-const SEND_DIGEST_TOOL: ToolDefinition = {
-  type: 'function',
-  function: {
-    name: SEND_DIGEST,
-    description:
-      'Signal that one or more items need attention within the next 24 hours. ' +
-      'An email with the subject and body you provide will be sent to the configured recipient. ' +
-      'Only call this when you have verified the items against files you have read.',
-    parameters: {
-      type: 'object',
-      properties: {
-        urgency: {
-          type: 'string',
-          enum: ['low', 'medium', 'high'],
-          description: 'How urgent the items are. Use "high" for same-day deadlines or anything with a hard cutoff.',
-        },
-        subject: {
-          type: 'string',
-          description: 'Short email subject, typically leading with the date and the most urgent item. e.g. "Today Aug 11: Pay NT$576 + Math class 15:00".',
-        },
-        body: {
-          type: 'string',
-          description:
-            'Markdown email body. Concise — typically 3-10 bullet points. Lead with the most urgent item. ' +
-            'Reference source files with relative markdown links like [appt](health/appointments.md). ' +
-            'Include dates, times, and timezones. Mention any web_search/web_fetch lookups inline briefly.',
+/**
+ * The two terminal tools with the horizon interpolated into their
+ * descriptions (see horizonLabel).
+ */
+function digestDecisionTools(horizon: string): ToolDefinition[] {
+  return [
+    {
+      type: 'function',
+      function: {
+        name: SKIP_DIGEST,
+        description:
+          `Signal that nothing in this notebook needs attention within the next ${horizon}. ` +
+          'No email will be sent. Call this when your review is complete and nothing is actionable.',
+        parameters: {
+          type: 'object',
+          properties: {},
         },
       },
-      required: ['urgency', 'subject', 'body'],
     },
-  },
-};
+    {
+      type: 'function',
+      function: {
+        name: SEND_DIGEST,
+        description:
+          `Signal that one or more items need attention within the next ${horizon}. ` +
+          'An email with the subject and body you provide will be sent to the configured recipient. ' +
+          'Only call this when you have verified the items against files you have read.',
+        parameters: {
+          type: 'object',
+          properties: {
+            urgency: {
+              type: 'string',
+              enum: ['low', 'medium', 'high'],
+              description: 'How urgent the items are. Use "high" for same-day deadlines or anything with a hard cutoff.',
+            },
+            subject: {
+              type: 'string',
+              description: 'Short email subject, typically leading with the date and the most urgent item. e.g. "Today Aug 11: Pay NT$576 + Math class 15:00".',
+            },
+            body: {
+              type: 'string',
+              description:
+                'Markdown email body. Concise — typically 3-10 bullet points. Lead with the most urgent item. ' +
+                'Reference source files with relative markdown links like [appt](health/appointments.md). ' +
+                'Include dates, times, and timezones. Mention any web_search/web_fetch lookups inline briefly.',
+            },
+          },
+          required: ['urgency', 'subject', 'body'],
+        },
+      },
+    },
+  ];
+}
 
-const DIGEST_DECISION_TOOLS: ToolDefinition[] = [SKIP_DIGEST_TOOL, SEND_DIGEST_TOOL];
 const TERMINAL_TOOLS = new Set<string>([SKIP_DIGEST, SEND_DIGEST]);
 
 // --- Task prompt ------------------------------------------------------------
 
-const DIGEST_TASK_PROMPT = [
-  'You are doing the daily review of this notebook.',
-  '',
-  'Goal: find anything that needs attention within the next 24 hours.',
-  '',
-  'Steps:',
-  '1. Call list_files to see the structure of the bundle.',
-  '2. Call git_log (and git_diff for a specific change) to see what changed',
-  '   since the previous digest — recent edits are prime candidates for review.',
-  '3. Call read_file on anything plausibly time-sensitive — calendars, todo',
-  '   lists, deadlines, appointment notes, scheduled maintenance, expiring',
-  '   items, reminders. Skip purely historical or reference material.',
-  '4. If a timely external fact would clarify whether something needs action',
-  '   (e.g. tomorrow\'s weather, a public holiday, a news event tied to a',
-  '   tracked item), use web_search to look it up — web_fetch the top result',
-  '   when the snippet alone is not enough to act on. Otherwise skip web_search.',
-  '',
-  'When you are done, signal your decision by calling EXACTLY ONE of:',
-  '- skip_digest    — if nothing needs attention in the next 24 hours.',
-  '- send_digest    — if one or more items need attention, passing urgency,',
-  '                   subject, and body. Do not invent items; if you are unsure',
-  '                   whether something falls in the next 24h, call skip_digest.',
-  '',
-  'Do not emit a final text answer. Your turn is complete once you call one of',
-  'these tools. Use plain text only between tool calls to think out loud if useful.',
-].join('\n');
+/**
+ * The review prompt. Wording is unchanged for the daily cadence; a bundle on
+ * an every-N-days schedule is told so, and the horizon becomes N days.
+ */
+function digestTaskPrompt(horizon: string, intervalDays: number): string {
+  const review = intervalDays > 1 ? `scheduled review (this notebook is reviewed every ${intervalDays} days)` : 'daily review';
+  return [
+    `You are doing the ${review} of this notebook.`,
+    '',
+    `Goal: find anything that needs attention within the next ${horizon}.`,
+    '',
+    'Steps:',
+    '1. Call list_files to see the structure of the bundle.',
+    '2. Call git_log (and git_diff for a specific change) to see what changed',
+    '   since the previous digest — recent edits are prime candidates for review.',
+    '3. Call read_file on anything plausibly time-sensitive — calendars, todo',
+    '   lists, deadlines, appointment notes, scheduled maintenance, expiring',
+    '   items, reminders. Skip purely historical or reference material.',
+    '4. If a timely external fact would clarify whether something needs action',
+    '   (e.g. tomorrow\'s weather, a public holiday, a news event tied to a',
+    '   tracked item), use web_search to look it up — web_fetch the top result',
+    '   when the snippet alone is not enough to act on. Otherwise skip web_search.',
+    '',
+    'When you are done, signal your decision by calling EXACTLY ONE of:',
+    `- skip_digest    — if nothing needs attention in the next ${horizon}.`,
+    '- send_digest    — if one or more items need attention, passing urgency,',
+    '                   subject, and body. Do not invent items; if you are unsure',
+    `                   whether something falls in the next ${horizon}, call skip_digest.`,
+    '',
+    'Do not emit a final text answer. Your turn is complete once you call one of',
+    'these tools. Use plain text only between tool calls to think out loud if useful.',
+  ].join('\n');
+}
 
 /**
  * Read-only Google tools offered to the digest when a googleUser is
@@ -349,13 +371,16 @@ export async function runDigestForBundle(
 
     const google = await resolveGoogleTools(bundle, log);
 
-    // Phase 2: the 24h review itself.
-    const result = await runReadOnlyTask(bundle, DIGEST_TASK_PROMPT, {
+    // Phase 2: the review itself — over the next 24 hours, or the bundle's
+    // every-N-days interval when digest.intervalDays is set.
+    const intervalDays = bundle.digest?.intervalDays ?? 1;
+    const horizon = horizonLabel(intervalDays);
+    const result = await runReadOnlyTask(bundle, digestTaskPrompt(horizon, intervalDays), {
       log,
       // Inherit the bundle's thinking setting.
       thinking: bundle.thinking === 'on' ? undefined : 'off',
       maxIterations: 20,
-      extraTools: [...GIT_TOOLS, ...DIGEST_DECISION_TOOLS],
+      extraTools: [...GIT_TOOLS, ...digestDecisionTools(horizon)],
       terminalTools: TERMINAL_TOOLS,
       ...(google.tools.length > 0
         ? {
@@ -404,7 +429,7 @@ export async function runDigestForBundle(
     const mail = await sendMail({
       to: DIGEST_TO,
       subject: `[${bundle.name}] ${base.subject}`,
-      body: `${decision.body}\n\n-- \nDaily digest from Notebook.\nBundle: ${bundle.name}`,
+      body: `${decision.body}\n\n-- \n${intervalDays > 1 ? `Digest (every ${intervalDays} days)` : 'Daily digest'} from Notebook.\nBundle: ${bundle.name}`,
     });
     base.status = 'emailed';
     base.emailRecipient = DIGEST_TO;

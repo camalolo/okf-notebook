@@ -4,8 +4,12 @@
  * Starts a node-cron job that fires DIGEST_CRON (default 8am) in DIGEST_TZ
  * (default TIMEZONE). Each tick:
  *   1. Loads bundles fresh from disk (so newly-added bundles are picked up).
- *   2. For each bundle, checks the per-bundle lastrun date; skips if it
- *      already ran today (idempotency against restarts / dev hot-reloads).
+ *   2. For each bundle, checks the per-bundle lastrun date against its
+ *      digest schedule — `digest.intervalDays` (default 1 = daily) and the
+ *      optional `digest.startFrom` anchor date: skips unless a scheduled day
+ *      is due (idempotency against restarts / dev hot-reloads, and the
+ *      "every N days from <date>" schedule). A day missed while the server
+ *      was down is caught up at the next tick.
  *   3. Runs the digest and advances lastrun regardless of outcome (so a
  *      failure doesn't cause a retry storm).
  *
@@ -56,6 +60,100 @@ function todayStamp(tz: string): string {
   return new Date().toLocaleString('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
 }
 
+const DAY_MS = 86_400_000;
+
+/** A `YYYY-MM-DD` stamp as a day number (UTC-midnight based, so arithmetic is DST-free). NaN when unparsable. */
+function stampToDay(stamp: string): number {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(stamp);
+  if (!m) return NaN;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / DAY_MS;
+}
+
+/** Day number → `YYYY-MM-DD`. */
+function dayToStamp(day: number): string {
+  return new Date(day * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** Whole calendar days from `fromStamp` to `toStamp` (both `YYYY-MM-DD`); negative backwards, NaN if `fromStamp` is unparsable. */
+export function daysBetween(fromStamp: string, toStamp: string): number {
+  return stampToDay(toStamp) - stampToDay(fromStamp);
+}
+
+/** `digest.intervalDays` normalized: whole number ≥ 1, anything else (absent, 0, NaN, 2.5) → 1 = daily. */
+function normalizeInterval(intervalDays: number | undefined): number {
+  return Number.isInteger(intervalDays) && (intervalDays as number) >= 1 ? (intervalDays as number) : 1;
+}
+
+/**
+ * The schedule's most recent due day on/before `today`, as a day number.
+ * Anchor-based: anchor + k×interval (k ≥ 0) — fixed weekdays, e.g. "every 7
+ * days from a Monday" is always a Monday.
+ */
+function lastDueDay(anchorDay: number, interval: number, todayDay: number): number {
+  return anchorDay + Math.floor((todayDay - anchorDay) / interval) * interval;
+}
+
+/**
+ * Whether a bundle's digest is due on `today`, given the `YYYY-MM-DD` stamp of
+ * its last run and its digest schedule (`digest.intervalDays`, default 1;
+ * optional `digest.startFrom` anchor).
+ *
+ * - With `startFrom` (`YYYY-MM-DD`): the scheduled days are the anchor and every
+ *   `intervalDays` after it — fixed, not drifting with the run date. Nothing
+ *   runs before the anchor; due when the most recent scheduled day (≤ today)
+ *   hasn't run yet, so a day missed while the server was down is caught up at
+ *   the next tick without shifting the phase.
+ * - Without `startFrom`: due when at least `intervalDays` days elapsed since
+ *   the last run (interval 1 = the historical "already ran today" gate).
+ *
+ * Never run (or an unreadable stamp) → due. A last run dated in the future
+ * (clock moved back, timezone change) → not due.
+ */
+export function isDigestDue(
+  lastRun: string | undefined,
+  schedule: { intervalDays?: number; startFrom?: string },
+  today: string,
+): boolean {
+  const interval = normalizeInterval(schedule.intervalDays);
+  const todayDay = stampToDay(today);
+  const lastRunDay = lastRun ? stampToDay(lastRun) : NaN;
+
+  const anchorDay = schedule.startFrom ? stampToDay(schedule.startFrom) : NaN;
+  if (!Number.isNaN(anchorDay)) {
+    if (todayDay < anchorDay) return false; // schedule hasn't started yet
+    const due = lastDueDay(anchorDay, interval, todayDay);
+    return Number.isNaN(lastRunDay) || lastRunDay < due;
+  }
+
+  if (Number.isNaN(lastRunDay)) return true;
+  return todayDay - lastRunDay >= interval;
+}
+
+/**
+ * The next scheduled day (YYYY-MM-DD) on/after `today` for a bundle, given the
+ * last run's stamp. `today` itself when the bundle is already due.
+ */
+export function nextDigestDay(
+  schedule: { intervalDays?: number; startFrom?: string },
+  lastRun: string | undefined,
+  today: string,
+): string {
+  const interval = normalizeInterval(schedule.intervalDays);
+  const todayDay = stampToDay(today);
+  const lastRunDay = lastRun ? stampToDay(lastRun) : NaN;
+
+  const anchorDay = schedule.startFrom ? stampToDay(schedule.startFrom) : NaN;
+  if (!Number.isNaN(anchorDay)) {
+    if (todayDay < anchorDay) return dayToStamp(anchorDay);
+    const due = lastDueDay(anchorDay, interval, todayDay);
+    const next = Number.isNaN(lastRunDay) || lastRunDay < due ? todayDay : due + interval;
+    return dayToStamp(next);
+  }
+
+  if (Number.isNaN(lastRunDay)) return today;
+  return dayToStamp(Math.max(todayDay, lastRunDay + interval));
+}
+
 let scheduledTask: ScheduledTask | null = null;
 
 /**
@@ -77,8 +175,11 @@ export async function runDigestTick(opts: {
     return [];
   }
 
-  const lastrun = opts.force ? {} : await readLastRun();
-  const updated: LastRunMap = { ...lastrun };
+  // A forced (manual) run ignores the gate for its targets but must still
+  // start from the stored map, or it would wipe every other bundle's stamp.
+  const stored = await readLastRun();
+  const lastrun = opts.force ? {} : stored;
+  const updated: LastRunMap = { ...stored };
   const records: DigestRunRecord[] = [];
 
   for (const bundle of targets) {
@@ -87,8 +188,14 @@ export async function runDigestTick(opts: {
       continue;
     }
 
-    if (lastrun[bundle.id] === today) {
-      console.log(`[digest] ${bundle.id}: already ran today (${today}), skipping`);
+    const schedule = {
+      intervalDays: bundle.digest?.intervalDays,
+      startFrom: bundle.digest?.startFrom,
+    };
+    if (!isDigestDue(lastrun[bundle.id], schedule, today)) {
+      console.log(
+        `[digest] ${bundle.id}: not due (last run ${lastrun[bundle.id] ?? 'never'}, next ${nextDigestDay(schedule, lastrun[bundle.id], today)}), skipping`,
+      );
       continue;
     }
 
@@ -96,7 +203,7 @@ export async function runDigestTick(opts: {
     records.push(record);
 
     // Advance lastrun regardless of success/failure — a failed run still
-    // counts as "tried today" so we don't retry-loop a broken bundle.
+    // counts as "tried" so we don't retry-loop a broken bundle.
     updated[bundle.id] = today;
     await writeLastRun(updated);
   }
