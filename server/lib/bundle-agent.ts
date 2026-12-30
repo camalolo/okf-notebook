@@ -19,6 +19,7 @@ import type { ChatMessage, ToolDefinition } from './llm.js';
 import { chatCompletionStream } from './llm.js';
 import { mcpManager } from './mcp-manager.js';
 import { validateWorkspaceAuth } from './workspace-auth.js';
+import { toolResultForLlm } from './tool-result.js';
 import {
   READONLY_TOOLS,
   executeTool,
@@ -218,7 +219,7 @@ export async function runReadOnlyTask(
       messages.push({
         role: 'tool',
         tool_call_id: tc.id,
-        content: JSON.stringify(result),
+        content: toolResultForLlm(result),
       });
     }
 

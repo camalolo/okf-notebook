@@ -19,6 +19,7 @@
 
 import type { StoredEvent } from '../chats.js';
 import type { ChatMessage, ToolCall } from './llm.js';
+import { toolResultForLlm } from './tool-result.js';
 
 /** Ids for reconstructed tool calls — unique within the request. */
 function synthId(n: number): string {
@@ -73,7 +74,7 @@ export function buildResumeMessages(events: StoredEvent[]): ChatMessage[] {
       messages.push({
         role: 'tool',
         tool_call_id: r.call.id,
-        content: JSON.stringify(r.result ?? null),
+        content: toolResultForLlm(r.result ?? null),
       });
     }
     pendingRound = [];

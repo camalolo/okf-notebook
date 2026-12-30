@@ -254,7 +254,28 @@ gate. For `full`-role users the editing tools are:
 Each successful `edit_file`/`create_file`/`delete_file`/`undo_edit` emits an
 `edit_applied` SSE
 event carrying the diff/contents so the frontend can render a collapsible diff
-card. Readonly-role users get only `read_file`, `list_files`, `view_image`,
+card.
+
+**Tool results are shaped for the LLM context (`server/lib/tool-result.ts`)** —
+`toolResultForLlm()` strips the UI-only full-file fields (`oldContent`,
+`newContent`, `content`) from write-tool results and caps the JSON at
+`MAX_TOOL_TEXT_CHARS` (60 000); `stripToolResult()` does the stripping for the
+persisted `tool` event and the `tool_call` SSE payload (the `proposed` event
+keeps the full before/after contents for the diff card). Applied at every LLM
+boundary: the chat loop (`chat.ts`), the background agent (`bundle-agent.ts`),
+and turn resume (`resume.ts`). Reason: the tool description always promised
+`edit_file` returns `{applied, path, diff}`, but the raw result also carried
+`oldContent`/`newContent` — a one-line edit on a 336 KB `log.md` returned ~700 KB
+of JSON, and every subsequent LLM call in the turn re-sent it, burning **15.3M
+prompt tokens in a 32-minute chat** (peak 1.04M in one call, "buying-a-new-pc"
+notebook, 2026-12-30).
+
+`read_file` is windowed for the same reason: files larger than
+`MAX_READ_CONTENT_CHARS` (50 000 chars, under the 60k JSON cap after escaping)
+return `{content: first window, offset, total_chars, truncated: true, note}` and
+accept `offset`/`limit` (characters) to page. Small files come back whole.
+
+Readonly-role users get only `read_file`, `list_files`, `view_image`,
 `extract_text`, `eval_maths`, `web_search`, `web_fetch`, `erc20_balances`,
 `erc20_transfers`, `portfolio_snapshot`, `safe_info`, `aave_positions`, and
 `dex_quote`. Git inspection (`git_status`, `git_diff`, `git_log`) is

@@ -39,6 +39,7 @@ import { evalMaths } from '../lib/maths.js';
 import { mcpManager } from '../lib/mcp-manager.js';
 import { validateWorkspaceAuth } from '../lib/workspace-auth.js';
 import { ensureGitRepo, isNoCommitsError } from '../lib/git-repo.js';
+import { capToolText, stripToolResult, toolResultForLlm } from '../lib/tool-result.js';
 import {
   appendEvent,
   renameChat,
@@ -61,6 +62,10 @@ const router = Router();
 
 const SKIP_DIRS = new Set(['node_modules', '.git']);
 
+// read_file window size — kept under MAX_TOOL_TEXT_CHARS so the JSON-escaped
+// result (quotes, newlines) still fits inside the tool-message cap.
+const MAX_READ_CONTENT_CHARS = 50_000;
+
 // --- Tool definitions -------------------------------------------------------
 
 const READ_FILE_TOOL: ToolDefinition = {
@@ -68,11 +73,22 @@ const READ_FILE_TOOL: ToolDefinition = {
   function: {
     name: 'read_file',
     description:
-      'Read a markdown file from the bundle. Returns { path, content, frontmatter }.',
+      'Read a markdown file from the bundle. Returns { path, content, frontmatter }. ' +
+      'Large files are windowed: at most 50000 characters per call, with ' +
+      '{ offset, total_chars, truncated: true, note } added when the file does not fit — ' +
+      'call again with offset (character position) to read the next window, or limit for a smaller one.',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Relative path to the .md file within the bundle.' },
+        offset: {
+          type: 'number',
+          description: 'Optional 0-based character offset to start reading from (large files).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional maximum number of characters to return (at most 50000).',
+        },
       },
       required: ['path'],
     },
@@ -796,20 +812,6 @@ export interface ToolContext {
   user?: Express.User;
 }
 
-/** Cap large OCR/extraction outputs so one tool call can't flood the context. */
-const MAX_TOOL_TEXT_CHARS = 60_000;
-
-function capToolText(text: string): { text: string; truncated: boolean } {
-  if (text.length <= MAX_TOOL_TEXT_CHARS) return { text, truncated: false };
-  return {
-    text:
-      text.slice(0, MAX_TOOL_TEXT_CHARS) +
-      `\n\n[… truncated: ${text.length - MAX_TOOL_TEXT_CHARS} more characters. ` +
-      'Request a narrower page range with `pages`, or call this tool for specific pages.]',
-    truncated: true,
-  };
-}
-
 /** Execute a single tool call, returning a JSON-serializable result object. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function executeTool(name: string, args: any, ctx: ToolContext): Promise<any> {
@@ -838,6 +840,34 @@ export async function executeTool(name: string, args: any, ctx: ToolContext): Pr
         throw err;
       }
       const parsed = matter(raw);
+      // Window large files so a single read can't flood the context (a 300 KB
+      // file is ~80k tokens, resent on every following call). Small files are
+      // returned whole; paged reads carry offset/total_chars/truncated/note.
+      const totalChars = raw.length;
+      // Number() tolerates numeric strings some models emit.
+      const rawOffset = Number(args?.offset);
+      const rawLimit = Number(args?.limit);
+      const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+      const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.min(Math.floor(rawLimit), MAX_READ_CONTENT_CHARS)
+          : MAX_READ_CONTENT_CHARS;
+      const end = Math.min(totalChars, offset + limit);
+      if (offset > 0 || end < totalChars) {
+        const content = raw.slice(offset, end);
+        return {
+          path: rel,
+          content,
+          frontmatter: parsed.data ?? {},
+          offset,
+          total_chars: totalChars,
+          truncated: true,
+          note:
+            end < totalChars
+              ? `Showing characters ${offset}–${end} of ${totalChars}. Call read_file again with offset=${end} for the next window.`
+              : `Showing characters ${offset}–${end} of ${totalChars} (end of file).`,
+        };
+      }
       return { path: rel, content: raw, frontmatter: parsed.data ?? {} };
     }
 
@@ -2037,11 +2067,18 @@ router.post('/:bundleId/chat', async (req, res, next) => {
             }
             log.debug(`Tool done: ${toolName} (${Date.now() - tTool}ms)`);
 
+            // The UI/timeline copy of the result: write tools drop their full
+            // before/after file contents here — those live in the
+            // `edit_applied` / `proposed` diff card below and must never
+            // bloat the tool event, the SSE payload, or (via resume) the
+            // model context.
+            const compactResult = stripToolResult(result);
+
             // Emit the tool-call event.
-            emit('tool_call', { name: toolName, args: parsedArgs, result });
+            emit('tool_call', { name: toolName, args: parsedArgs, result: compactResult });
 
             // Persist tool event.
-            persist({ kind: 'tool', toolCall: { name: toolName, args: parsedArgs as Record<string, unknown>, result } });
+            persist({ kind: 'tool', toolCall: { name: toolName, args: parsedArgs as Record<string, unknown>, result: compactResult } });
 
             // For edit_file / create_file, emit an edit_applied event
             // with the diff so the frontend can render a collapsible diff card.
@@ -2120,11 +2157,14 @@ router.post('/:bundleId/chat', async (req, res, next) => {
               }
             }
 
-            // Append the tool result message.
+            // Append the tool result message. Full-file edit contents are
+            // stripped and the payload capped: every later LLM call in the
+            // turn re-sends it, so an uncapped 300 KB edit result would cost
+            // ~2×80k tokens per subsequent round.
             callMessages.push({
               role: 'tool',
               tool_call_id: tc.id,
-              content: JSON.stringify(result),
+              content: toolResultForLlm(result),
             });
 
             // view_image: the tool only signals WHAT to show. The images are

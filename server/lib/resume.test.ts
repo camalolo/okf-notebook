@@ -97,6 +97,36 @@ describe('buildResumeMessages', () => {
     expect(msgs.map((m) => m.content)).toEqual(['SUMMARY', 'new']);
   });
 
+  it('caps and strips oversized tool results so a resume never floods the context', () => {
+    const huge = 'x'.repeat(400_000);
+    const events = [
+      ev('user', 0, { content: 'edit the log' }),
+      tool(1, 'edit_file', {
+        applied: true,
+        path: 'log.md',
+        oldContent: huge,
+        newContent: huge,
+        diff: '@@ -1 +1 @@\n-a\n+b',
+      }),
+      tool(2, 'web_fetch', { content: huge }),
+      ev('turn_end', 3, { interrupted: true }),
+    ];
+    const msgs = buildResumeMessages(events);
+    const toolMsgs = msgs.filter((m) => m.role === 'tool');
+    expect(toolMsgs).toHaveLength(2);
+    const editContent = String(toolMsgs[0]!.content);
+    expect(editContent).not.toContain('oldContent');
+    expect(editContent).not.toContain('newContent');
+    expect(JSON.parse(editContent)).toEqual({
+      applied: true,
+      path: 'log.md',
+      diff: '@@ -1 +1 @@\n-a\n+b',
+    });
+    const fetchContent = String(toolMsgs[1]!.content);
+    expect(fetchContent.length).toBeLessThan(70_000);
+    expect(fetchContent).toContain('[… truncated:');
+  });
+
   it('throws when there is nothing to resume', () => {
     expect(() =>
       buildResumeMessages([ev('user', 0, { content: 'hi' }), ev('turn_end', 1)]),

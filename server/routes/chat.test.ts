@@ -7,6 +7,7 @@ import {
   WRITE_TOOLS,
   GIT_TOOLS,
   buildSystemPrompt,
+  executeTool,
 } from './chat.js';
 import type { ToolDefinition } from '../lib/llm.js';
 import type { BundleConfig } from '../config.js';
@@ -123,5 +124,57 @@ describe('buildSystemPrompt advertises only exposed capabilities', () => {
     const prompt = await buildSystemPrompt(bundle, [], ['read_file', 'list_files', 'eval_maths', 'web_search']);
     expect(prompt).toContain('web_search');
     expect(prompt).not.toContain('web_fetch');
+  });
+});
+
+describe('read_file windowing (keeps huge files from flooding the context)', () => {
+  const bigContent = Array.from({ length: 4000 }, (_, i) => `line ${i} ${'x'.repeat(20)}`).join('\n');
+  let dir: string;
+  let ctx: { bundle: BundleConfig };
+
+  beforeAll(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-readfile-'));
+    await fs.writeFile(path.join(dir, 'small.md'), '---\ntitle: Small\n---\nhello world\n');
+    await fs.writeFile(path.join(dir, 'big.md'), bigContent);
+    ctx = {
+      bundle: { id: 't', name: 'T', path: dir, icon: '', description: '' },
+    };
+  });
+
+  afterAll(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('returns a small file whole', async () => {
+    const r = await executeTool('read_file', { path: 'small.md' }, ctx);
+    expect(r.content).toBe('---\ntitle: Small\n---\nhello world\n');
+    expect(r.truncated).toBeUndefined();
+    expect(r.frontmatter.title).toBe('Small');
+  });
+
+  it('windows a large file, keeping the serialized result under the tool-message cap', async () => {
+    const r = await executeTool('read_file', { path: 'big.md' }, ctx);
+    expect(r.truncated).toBe(true);
+    expect(r.offset).toBe(0);
+    expect(r.total_chars).toBe(bigContent.length);
+    expect(r.content).toBe(bigContent.slice(0, 50_000));
+    expect(r.note).toContain('offset=50000');
+    expect(JSON.stringify(r).length).toBeLessThanOrEqual(60_000);
+  });
+
+  it('pages with offset/limit through to the end of the file', async () => {
+    const mid = await executeTool('read_file', { path: 'big.md', offset: 50_000, limit: 10_000 }, ctx);
+    expect(mid.content).toBe(bigContent.slice(50_000, 60_000));
+    expect(mid.truncated).toBe(true);
+
+    const last = await executeTool('read_file', { path: 'big.md', offset: bigContent.length - 100 }, ctx);
+    expect(last.content).toBe(bigContent.slice(-100));
+    expect(last.truncated).toBe(true);
+    expect(last.note).toContain('end of file');
+  });
+
+  it('caps limit at the 50000-char window', async () => {
+    const r = await executeTool('read_file', { path: 'big.md', limit: 1_000_000 }, ctx);
+    expect(r.content.length).toBe(50_000);
   });
 });
